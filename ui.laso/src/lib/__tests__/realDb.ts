@@ -75,13 +75,28 @@ export async function installRealDb(seed?: (raw: DatabaseSync) => void): Promise
           handle.exec(sql);
           return null;
         case "db_execute_transaction": {
-          const statements = (args.statements as Array<{ sql: string; values?: unknown[] }>) ?? [];
+          const statements = (args.statements as Array<{
+            sql: string;
+            values?: unknown[];
+            expected_rows?: number | null;
+            error_message?: string | null;
+          }>) ?? [];
           const results: Array<{ rowsAffected: number; lastInsertId: number }> = [];
           handle.exec("BEGIN");
           try {
             for (const st of statements) {
               const n = bind(st.sql, st.values ?? []);
               const r = handle.prepare(n.sql).run(...(n.values as never[]));
+              if (
+                st.expected_rows !== undefined
+                && st.expected_rows !== null
+                && Number(r.changes) !== Number(st.expected_rows)
+              ) {
+                throw new Error(
+                  st.error_message
+                    ?? `Expected ${st.expected_rows} row(s), changed ${Number(r.changes)}.`,
+                );
+              }
               results.push({ rowsAffected: Number(r.changes), lastInsertId: Number(r.lastInsertRowid) });
             }
             handle.exec("COMMIT");

@@ -29,6 +29,20 @@ export interface Database {
   load(path: string): Promise<Database>;
 }
 
+/** Run a statement list atomically when the bridge supports it. */
+export async function executeStatements(
+  db: Database,
+  statements: DbTransactionStatement[],
+): Promise<ExecResult[]> {
+  if (statements.length === 0) return [];
+  if (db.executeTransaction && IS_TAURI) return db.executeTransaction(statements);
+  const results: ExecResult[] = [];
+  for (const statement of statements) {
+    results.push(await db.execute(statement.sql, statement.values));
+  }
+  return results;
+}
+
 /** Mock database for browser environment */
 const MockDb: Database = {
   execute: async () => ({ rowsAffected: 0 }),
@@ -172,7 +186,7 @@ async function initDb(): Promise<Database> {
 
 /** Highest schema version this build knows how to migrate to. Bump this
  * alongside adding a new migrate_vN. */
-const MAX_KNOWN_SCHEMA_VERSION = 38;
+const MAX_KNOWN_SCHEMA_VERSION = 39;
 
 /**
  * One-time repair for devices whose local DB was left in the specific
@@ -307,6 +321,7 @@ export async function runMigrations(db: Database): Promise<void> {
         if (user_version < 36) await migrate_v36(db);
         if (user_version < 37) await migrate_v37(db);
         if (user_version < 38) await migrate_v38(db);
+        if (user_version < 39) await migrate_v39(db);
         await ensureAuditLogSchema(db);
         await ensurePrescriptionSchema(db);
     } catch (e) {
@@ -2101,9 +2116,11 @@ export async function getDeviceId(): Promise<string> {
 export async function cacheSales(items: Sale[]): Promise<void> {
   if (items.length === 0) return;
   const db = await getDb();
-  for (const item of items) {
-    await db.execute(
-      `INSERT OR REPLACE INTO sales
+  const now = new Date().toISOString();
+  const statements: DbTransactionStatement[] = items.map((item) => {
+    const incomingItems = JSON.stringify(item.items ?? []);
+    return {
+      sql: `INSERT INTO sales
         (id, organization_id, branch_id, sale_number, customer_id, customer_name,
          subtotal, discount_amount, tax_amount, total_amount, price_contract_id,
          contract_name, contract_discount_percentage, payment_method, payment_status,
@@ -2112,11 +2129,50 @@ export async function cacheSales(items: Sale[]): Promise<void> {
          insurance_claim_number, patient_copay_amount, insurance_covered_amount,
          insurance_verified, insurance_verified_at, insurance_verified_by,
          notes, status, receipt_printed, receipt_emailed, items_json, items_count,
-         sync_status, sync_version, synced_at, updated_at, created_at)
+         stock_effect_state, sync_status, sync_version, synced_at, updated_at, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
                $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
-               $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40)`,
-      [
+               $28, $29, $30, $31, $32, $33, $34, $35, 'pending', $36, $37, $38, $39, $40)
+       ON CONFLICT(id) DO UPDATE SET
+         organization_id = excluded.organization_id,
+         branch_id = excluded.branch_id,
+         sale_number = excluded.sale_number,
+         customer_id = excluded.customer_id,
+         customer_name = excluded.customer_name,
+         subtotal = excluded.subtotal,
+         discount_amount = excluded.discount_amount,
+         tax_amount = excluded.tax_amount,
+         total_amount = excluded.total_amount,
+         price_contract_id = excluded.price_contract_id,
+         contract_name = excluded.contract_name,
+         contract_discount_percentage = excluded.contract_discount_percentage,
+         payment_method = excluded.payment_method,
+         payment_status = excluded.payment_status,
+         amount_paid = excluded.amount_paid,
+         change_amount = excluded.change_amount,
+         payment_reference = excluded.payment_reference,
+         prescription_id = excluded.prescription_id,
+         prescription_number = excluded.prescription_number,
+         prescriber_name = excluded.prescriber_name,
+         cashier_id = excluded.cashier_id,
+         pharmacist_id = excluded.pharmacist_id,
+         insurance_claim_number = excluded.insurance_claim_number,
+         patient_copay_amount = excluded.patient_copay_amount,
+         insurance_covered_amount = excluded.insurance_covered_amount,
+         insurance_verified = excluded.insurance_verified,
+         insurance_verified_at = excluded.insurance_verified_at,
+         insurance_verified_by = excluded.insurance_verified_by,
+         notes = excluded.notes,
+         status = excluded.status,
+         receipt_printed = excluded.receipt_printed,
+         receipt_emailed = excluded.receipt_emailed,
+         items_json = CASE WHEN excluded.items_json <> '[]' THEN excluded.items_json ELSE sales.items_json END,
+         items_count = CASE WHEN excluded.items_json <> '[]' THEN excluded.items_count ELSE sales.items_count END,
+         sync_status = CASE WHEN sales.sync_status = 'pending' THEN sales.sync_status ELSE excluded.sync_status END,
+         sync_version = CASE WHEN sales.sync_status = 'pending' THEN sales.sync_version ELSE excluded.sync_version END,
+         synced_at = CASE WHEN sales.sync_status = 'pending' THEN sales.synced_at ELSE excluded.synced_at END,
+         updated_at = excluded.updated_at`,
+      values: [
         item.id,
         item.organization_id,
         item.branch_id,
@@ -2150,16 +2206,17 @@ export async function cacheSales(items: Sale[]): Promise<void> {
         item.status,
         item.receipt_printed ? 1 : 0,
         item.receipt_emailed ? 1 : 0,
-        JSON.stringify(item.items ?? []),
+        incomingItems,
         item.items_count ?? (item.items ? item.items.reduce((sum, item) => sum + (item.quantity ?? 0), 0) : 0),
         "synced",
         item.sync_version ?? 1,
         item.synced_at ?? null,
-        item.updated_at,
-        item.created_at,
-      ]
-    );
-  }
+        item.updated_at ?? now,
+        item.created_at ?? now,
+      ],
+    };
+  });
+  await executeStatements(db, statements);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3042,6 +3099,32 @@ export async function migrate_v37(db: Database, organizationId?: string | null):
     );
   }
   await db.execute("PRAGMA user_version = 37");
+}
+
+export async function migrate_v39(db: Database): Promise<void> {
+  await db.execute("BEGIN IMMEDIATE");
+  try {
+    for (const table of ["sales", "sales_crr"]) {
+      const columns = await db.select<{ name: string }[]>(`PRAGMA table_info(${table})`);
+      if (columns.length === 0) continue;
+      if (!columns.some((column) => column.name === "stock_effect_state")) {
+        await db.execute(
+          `ALTER TABLE ${table} ADD COLUMN stock_effect_state TEXT NOT NULL DEFAULT 'pending'`,
+        );
+        await db.execute(
+          `UPDATE ${table} SET stock_effect_state = 'unknown'`,
+        );
+      }
+    }
+    await db.execute(
+      "CREATE INDEX IF NOT EXISTS idx_sales_stock_effect_state ON sales (stock_effect_state)",
+    );
+    await db.execute("PRAGMA user_version = 39");
+    await db.execute("COMMIT");
+  } catch (error) {
+    await db.execute("ROLLBACK");
+    throw error;
+  }
 }
 
 export async function migrate_v38(db: Database): Promise<void> {
