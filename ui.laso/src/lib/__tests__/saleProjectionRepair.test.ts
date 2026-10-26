@@ -379,6 +379,36 @@ describe("stock reconciliation", () => {
     expect(rawDb().prepare("SELECT COUNT(*) AS n FROM sync_meta").get()).toEqual({ n: 0 });
   });
 
+  it("is a no-op when local stock already matches the server", async () => {
+    insertInventory(rawDb(), { quantity: 76, sellable: 76 });
+    insertBatch(rawDb(), { id: "batch-1", remaining: 76, expiry: EXPIRY });
+    insertSale(SALE_1, "applied", JSON.stringify([ITEM]), 1);
+    mocks.getBranchInventory.mockResolvedValue(page([serverInventory(76)]));
+    mocks.getBatches.mockResolvedValue(page([serverBatch("batch-1", 76)]));
+
+    const before = rawDb()
+      .prepare(
+        `SELECT sync_version, updated_at, quantity, sellable_quantity
+           FROM branch_inventory WHERE branch_id = ? AND drug_id = ?`,
+      )
+      .get(TEST_BRANCH, GEBEDOL);
+
+    const result = await repair.applyStockReconciliation(TEST_BRANCH);
+
+    expect(result.applied).toBe(true);
+    expect(result.inventoryToUpdate).toBe(0);
+    expect(result.batchesToUpdate).toBe(0);
+    expect(result.salesToMarkApplied).toBe(0);
+    expect(
+      rawDb()
+        .prepare(
+          `SELECT sync_version, updated_at, quantity, sellable_quantity
+             FROM branch_inventory WHERE branch_id = ? AND drug_id = ?`,
+        )
+        .get(TEST_BRANCH, GEBEDOL),
+    ).toEqual(before);
+  });
+
   it("refuses to apply while an outbox event is not accepted", async () => {
     insertInventory(rawDb(), { quantity: 79, sellable: 79 });
     insertBatch(rawDb(), { id: "batch-1", remaining: 79, expiry: EXPIRY });

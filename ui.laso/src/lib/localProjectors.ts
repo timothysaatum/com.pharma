@@ -425,15 +425,46 @@ async function _saleCreated(db: Db, e: EventEnvelope): Promise<void> {
   const currentState = existing.length > 0
     ? existing[0].stock_effect_state ?? "unknown"
     : null;
+
+  // A sale event can reference a batch whose `drug_batch_created` event comes
+  // later in the log. The real atlasdb backfill does exactly that: sales at
+  // seq 11..20 point at a batch created at seq 80, and that batch's remaining
+  // quantity already includes those sales. Treating the missing row as a hard
+  // failure wedged the entire replay. Defer the stock effect instead, keep the
+  // sale honest as `unknown`, and let the batch event or the server
+  // reconciliation settle it. An existing batch with insufficient stock is
+  // still a hard failure because that is a real divergence, not event ordering.
+  const needsStockCheck =
+    stockChanges.length > 0
+    && (currentState === "pending" || existing.length === 0);
+  let missingBatchIds: string[] = [];
+  if (needsStockCheck) {
+    const batchIds = [...new Set(stockChanges.map((change) => change.batchId))];
+    const placeholders = batchIds.map((_, index) => `$${index + 1}`).join(",");
+    const rows = await db.select<{ id: string }[]>(
+      `SELECT id FROM drug_batches WHERE id IN (${placeholders})`,
+      batchIds,
+    );
+    const present = new Set(rows.map((row) => row.id));
+    missingBatchIds = batchIds.filter((id) => !present.has(id));
+  }
+
+  const hasStockChanges = stockChanges.length > 0;
+  const stockIsDeferred = hasStockChanges && missingBatchIds.length > 0;
   const targetState: "applied" | "unknown" =
     currentState === "applied" || currentState === "unknown"
       ? currentState
-      : stockChanges.length > 0 || items.length === 0
-        ? "applied"
-        : "unknown";
+      : hasStockChanges
+        ? stockIsDeferred
+          ? "unknown"
+          : "applied"
+        : items.length === 0
+          ? "applied"
+          : "unknown";
   const shouldApplyStock =
-    currentState === "pending"
-    || (existing.length === 0 && targetState === "applied");
+    !stockIsDeferred
+    && (currentState === "pending"
+      || (existing.length === 0 && targetState === "applied"));
 
   // A replayed sale must not move stock twice, but an existing row may still
   // need contract metadata and items: older server events omitted the contract

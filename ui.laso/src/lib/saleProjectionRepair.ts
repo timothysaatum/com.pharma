@@ -469,6 +469,15 @@ export async function applyStockReconciliation(
     throw new Error(preview.blockedReasons.join(" "));
   }
 
+  const hasWork =
+    preview.inventoryToInsert
+    + preview.inventoryToUpdate
+    + preview.batchesToInsert
+    + preview.batchesToUpdate
+    + preview.salesToMarkApplied
+    > 0;
+  if (!hasWork) return { ...preview, applied: true };
+
   const db = await getDb();
   const now = new Date().toISOString();
   const statements: DbTransactionStatement[] = [];

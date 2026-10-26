@@ -236,12 +236,30 @@ describe("sale_created stock projection state machine", () => {
     });
   });
 
-  it("rolls back the sale and items when a batch is missing", async () => {
+  it("defers a missing batch without wedging the event stream", async () => {
     insertSale("pending");
     insertInventory(rawDb(), { quantity: 100, sellable: 100 });
 
+    await applyEventLocally(event([{ batch_id: "missing-batch", quantity_used: 2 }]));
+
+    expect(readSale()).toMatchObject({
+      items_json: JSON.stringify([ITEM]),
+      items_count: 1,
+      stock_effect_state: "unknown",
+    });
+    expect(stock()).toEqual({
+      inventory: { quantity: 100, sellable_quantity: 100 },
+      batch: undefined,
+    });
+  });
+
+  it("rolls back when an existing batch has insufficient stock", async () => {
+    insertSale("pending");
+    insertInventory(rawDb(), { quantity: 1, sellable: 1 });
+    insertBatch(rawDb(), { id: BATCH, remaining: 1 });
+
     await expect(
-      applyEventLocally(event([{ batch_id: "missing-batch", quantity_used: 2 }])),
+      applyEventLocally(event([{ batch_id: BATCH, quantity_used: 2 }])),
     ).rejects.toThrow(/missing or has insufficient/);
 
     expect(readSale()).toMatchObject({
@@ -250,8 +268,8 @@ describe("sale_created stock projection state machine", () => {
       stock_effect_state: "pending",
     });
     expect(stock()).toEqual({
-      inventory: { quantity: 100, sellable_quantity: 100 },
-      batch: undefined,
+      inventory: { quantity: 1, sellable_quantity: 1 },
+      batch: 1,
     });
   });
 

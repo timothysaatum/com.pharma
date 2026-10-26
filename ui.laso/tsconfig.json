@@ -30,7 +30,8 @@
     }
   },
   "include": [
-    "src"
+    "src",
+    "evals"
   ],
   "references": [
     {
