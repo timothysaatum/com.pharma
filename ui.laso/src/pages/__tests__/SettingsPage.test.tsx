@@ -11,6 +11,10 @@ vi.mock('@/components/settings/BranchesTab', () => ({
   BranchesTab: () => <div>Branches settings tab</div>,
 }));
 
+vi.mock('@/components/settings/SyncTab', () => ({
+  SyncTab: () => <div>Sync settings tab</div>,
+}));
+
 import SettingsPage from '../SettingsPage';
 
 describe('SettingsPage tabs', () => {
@@ -24,6 +28,18 @@ describe('SettingsPage tabs', () => {
     );
 
     expect(screen.getByText('Organization settings tab')).toBeTruthy();
+  });
+
+  it('selects sync repair from the route', () => {
+    render(
+      <MemoryRouter initialEntries={['/settings/sync']}>
+        <Routes>
+          <Route path="/settings/:tab" element={<SettingsPage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText('Sync settings tab')).toBeTruthy();
   });
 
   it('selects branch management from the route', () => {

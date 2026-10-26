@@ -1,8 +1,9 @@
 /**
  * ─────────────────────────────────────────────────────────────
- * Admin-only settings hub. Currently exposes the Branches tab.
- * Structured for easy expansion: add Users, Billing, Org tabs
- * by dropping new <Tab> entries and lazy-loading their panels.
+ * Admin-only settings hub: organisation, branches, roles, security,
+ * and the sync repair panel.
+ * Structured for easy expansion: add Users or Billing tabs by dropping
+ * new <Tab> entries and lazy-loading their panels.
  *
  * Access: admin | super_admin only (enforced in RequireAuth +
  * the nav item's roles filter in AppShell).
@@ -10,11 +11,12 @@
 
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { GitBranch, Building2, ChevronRight, Shield, ShieldCheck } from "lucide-react";
+import { GitBranch, Building2, ChevronRight, RefreshCw, Shield, ShieldCheck } from "lucide-react";
 import { BranchesTab } from "@/components/settings/BranchesTab";
 import { OrganizationTab } from "@/components/settings/OrganizationTab";
 import { RolesTab } from "@/components/settings/RolesTab";
 import { SecurityTab } from "@/components/settings/SecurityTab";
+import { SyncTab } from "@/components/settings/SyncTab";
 import { parseSettingsTab, type SettingsTabId } from "@/lib/routes";
 
 interface Tab {
@@ -48,6 +50,12 @@ const TABS: Tab[] = [
         icon: ShieldCheck,
         label: "Security",
         description: "MFA & authentication",
+    },
+    {
+        id: "sync",
+        icon: RefreshCw,
+        label: "Sync",
+        description: "Repair stock & items",
     },
 ];
 
@@ -122,6 +130,7 @@ export default function SettingsPage() {
                     {activeTab === "branches" && <BranchesTab />}
                     {activeTab === "roles" && <RolesTab />}
                     {activeTab === "security" && <SecurityTab />}
+                    {activeTab === "sync" && <SyncTab />}
                 </div>
             </div>
         </div>

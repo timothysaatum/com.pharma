@@ -9,6 +9,7 @@
 import { useState } from "react";
 import { RefreshCw, WifiOff, AlertTriangle, CheckCircle2 } from "lucide-react";
 import { useSyncStatus } from "@/hooks/useSyncStatus";
+import { useSaleProjectionGap } from "@/hooks/useSaleProjectionGap";
 import { SyncConflictModal } from "@/components/layout/SyncConflictModal";
 import { VoidSaleFailureModal } from "@/components/layout/VoidSaleFailureModal";
 import type { QueuedFailure } from "@/lib/localDb";
@@ -29,6 +30,8 @@ interface SyncIndicatorProps {
 export function SyncIndicator({ collapsed = false }: SyncIndicatorProps) {
     const hook = useSyncStatus();
     const { status, pendingCount, lastSyncAt, conflicts, failures, syncNow, discardFailure } = hook;
+    const projectionGap = useSaleProjectionGap();
+    const hasProjectionGap = projectionGap.unresolved > 0 || projectionGap.missingItems > 0;
     const [showConflictModal, setShowConflictModal] = useState(false);
     const [voidingFailure, setVoidingFailure] = useState<QueuedFailure | null>(null);
 
@@ -74,7 +77,7 @@ export function SyncIndicator({ collapsed = false }: SyncIndicatorProps) {
             return <RefreshCw className="w-3.5 h-3.5 animate-spin text-brand-400" />;
         if (status === "offline")
             return <WifiOff className="w-3.5 h-3.5 text-amber-400" />;
-        if (status === "error" || hasConflicts || hasFailures || isProjectionStalled)
+        if (status === "error" || hasConflicts || hasFailures || isProjectionStalled || hasProjectionGap)
             return <AlertTriangle className="w-3.5 h-3.5 text-red-400" />;
         if (neverSynced)
             return <AlertTriangle className="w-3.5 h-3.5 text-red-400" />;
@@ -100,6 +103,7 @@ export function SyncIndicator({ collapsed = false }: SyncIndicatorProps) {
         if (status === "error") return "Sync error";
         if (neverSynced) return "Never synced";
         if (pendingCount > 0) return `${pendingCount} pending`;
+        if (hasProjectionGap) return "Stock unverified";
         return formatRelative(lastSyncAt);
     })();
 
@@ -167,6 +171,14 @@ export function SyncIndicator({ collapsed = false }: SyncIndicatorProps) {
                 <p className="mt-1.5 text-xs text-red-400 leading-tight">
                     No data has synced to this device yet — stock figures may be
                     incomplete.
+                </p>
+            )}
+
+            {/* Projection gap — sales whose stock effect or item payload is not
+                trustworthy yet. This is distinct from a stuck event cursor. */}
+            {hasProjectionGap && (
+                <p className="mt-1.5 text-xs text-amber-400 leading-tight">
+                    Stock may not match the server: {projectionGap.missingItems} sale{projectionGap.missingItems === 1 ? "" : "s"} missing items, {projectionGap.unresolved} sale{projectionGap.unresolved === 1 ? "" : "s"} unverified. Open Settings &gt; Sync to review.
                 </p>
             )}
 

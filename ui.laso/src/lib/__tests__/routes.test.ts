@@ -23,6 +23,7 @@ describe('route helpers', () => {
 
   it('normalizes settings tabs', () => {
     expect(parseSettingsTab('branches')).toBe('branches');
+    expect(parseSettingsTab('sync')).toBe('sync');
     expect(parseSettingsTab('organization')).toBe('organization');
     expect(parseSettingsTab('organization-stats')).toBe('organization');
     expect(parseSettingsTab()).toBe('organization');
