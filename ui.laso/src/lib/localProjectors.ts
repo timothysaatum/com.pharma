@@ -18,10 +18,14 @@
  *   - Deletes:  UPDATE SET is_deleted=1 (idempotent)
  */
 
-import { getDb, setVersionVector, markEventApplied } from "@/lib/localDb";
-import type { VectorClock } from "@/lib/localDb";
+import { executeStatements, getDb, setVersionVector, markEventApplied } from "@/lib/localDb";
+import type { DbTransactionStatement, VectorClock } from "@/lib/localDb";
 import type { EventEnvelope } from "@/lib/eventEnvelope";
-import { refreshQuantities, refreshQuantitiesForPairs } from "@/lib/sellableQty";
+import {
+  buildRefreshQuantityStatements,
+  refreshQuantities,
+  refreshQuantitiesForPairs,
+} from "@/lib/sellableQty";
 import { appEvents } from "@/lib/events";
 
 type Db = Awaited<ReturnType<typeof getDb>>;
@@ -402,151 +406,195 @@ async function _saleCreated(db: Db, e: EventEnvelope): Promise<void> {
   const p = e.payload as Record<string, unknown>;
   const items = (p.items ?? []) as Array<Record<string, unknown>>;
   const now = new Date().toISOString();
+  const saleId = String(e.aggregate_id);
+  const branchId = String(p.branch_id ?? e.branch_id);
+  const incomingItems = JSON.stringify(items);
+
+  const batchChanges = (p.batch_changes ?? []) as Array<Record<string, unknown>>;
+  const stockChanges = batchChanges
+    .map((change) => ({
+      batchId: change.batch_id != null ? String(change.batch_id) : "",
+      quantity: Number(change.quantity_used ?? 0),
+    }))
+    .filter((change) => change.batchId && change.quantity > 0);
+
+  const existing = await db.select<{ id: string; stock_effect_state: string | null }[]>(
+    "SELECT id, stock_effect_state FROM sales WHERE id = $1",
+    [saleId]
+  );
+  const currentState = existing.length > 0
+    ? existing[0].stock_effect_state ?? "unknown"
+    : null;
+  const targetState: "applied" | "unknown" =
+    currentState === "applied" || currentState === "unknown"
+      ? currentState
+      : stockChanges.length > 0 || items.length === 0
+        ? "applied"
+        : "unknown";
+  const shouldApplyStock =
+    currentState === "pending"
+    || (existing.length === 0 && targetState === "applied");
 
   // A replayed sale must not move stock twice, but an existing row may still
-  // need contract metadata: older server events omitted it entirely. Update
-  // only the contract snapshot, then stop before the stock side effects.
-  const existing = await db.select<{ id: string }[]>(
-    "SELECT id FROM sales WHERE id = $1",
-    [String(e.aggregate_id)]
-  );
-  if (existing.length > 0) {
-    const contractFields: Array<[string, unknown]> = [];
-    if ("price_contract_id" in p) {
-      contractFields.push([
-        "price_contract_id",
-        p.price_contract_id != null ? String(p.price_contract_id) : null,
-      ]);
-    }
-    if ("contract_name" in p) {
-      contractFields.push([
-        "contract_name",
-        p.contract_name != null ? String(p.contract_name) : null,
-      ]);
-    }
-    if ("contract_discount_percentage" in p) {
-      contractFields.push([
-        "contract_discount_percentage",
-        p.contract_discount_percentage != null
-          ? Number(p.contract_discount_percentage)
-          : null,
-      ]);
-    }
-    if ("contract_type" in p) {
-      contractFields.push([
-        "contract_type",
-        p.contract_type != null ? String(p.contract_type) : null,
-      ]);
-    }
-    if ("contract_resolution" in p) {
-      contractFields.push([
-        "contract_resolution",
-        p.contract_resolution != null ? String(p.contract_resolution) : null,
-      ]);
-    }
-    if (contractFields.length > 0) {
-      const setClauses = contractFields
-        .map(([name], index) => `${name} = $${index + 1}`)
-        .join(", ");
-      const timestampIndex = contractFields.length + 1;
-      await db.execute(
-        `UPDATE sales SET ${setClauses}, updated_at = $${timestampIndex}
-          WHERE id = $${timestampIndex + 1}`,
-        [
-          ...contractFields.map(([, value]) => value),
-          e.authored_at ?? now,
-          String(e.aggregate_id),
-        ]
-      );
-    }
-    return;
-  }
-
-  // Write the sale row.
-  await db.execute(
-    `INSERT OR IGNORE INTO sales
-       (id, organization_id, branch_id, sale_number, customer_id, customer_name,
-        subtotal, discount_amount, tax_amount, total_amount,
-        price_contract_id, contract_name, contract_discount_percentage,
-        contract_type, contract_resolution,
-        payment_method, payment_status, amount_paid, change_amount,
-        payment_reference, prescription_id, prescription_number, prescriber_name,
-        cashier_id, pharmacist_id,
-        insurance_claim_number, patient_copay_amount, insurance_covered_amount,
-        insurance_verified, insurance_verified_at, insurance_verified_by,
-        notes, status, receipt_printed, receipt_emailed,
-        items_json, items_count,
-        sync_status, sync_version, synced_at, updated_at, created_at)
-     VALUES
-       ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
-        $20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,
-        $36,$37,'synced',1,NULL,$38,$38)`,
-    [
-      String(e.aggregate_id),
-      String(p.organization_id ?? e.org_id),
-      String(p.branch_id ?? e.branch_id),
-      p.sale_number != null ? String(p.sale_number) : "",
-      p.customer_id != null ? String(p.customer_id) : null,
-      p.customer_name != null ? String(p.customer_name) : null,
-      Number(p.subtotal ?? 0),
-      Number(p.discount_amount ?? 0),
-      Number(p.tax_amount ?? 0),
-      Number(p.total_amount ?? 0),
+  // need contract metadata and items: older server events omitted the contract
+  // snapshot, and the list endpoint used to cache sales without items.
+  const contractFields: Array<[string, unknown]> = [];
+  if ("price_contract_id" in p) {
+    contractFields.push([
+      "price_contract_id",
       p.price_contract_id != null ? String(p.price_contract_id) : null,
+    ]);
+  }
+  if ("contract_name" in p) {
+    contractFields.push([
+      "contract_name",
       p.contract_name != null ? String(p.contract_name) : null,
-      p.contract_discount_percentage != null ? Number(p.contract_discount_percentage) : null,
+    ]);
+  }
+  if ("contract_discount_percentage" in p) {
+    contractFields.push([
+      "contract_discount_percentage",
+      p.contract_discount_percentage != null
+        ? Number(p.contract_discount_percentage)
+        : null,
+    ]);
+  }
+  if ("contract_type" in p) {
+    contractFields.push([
+      "contract_type",
       p.contract_type != null ? String(p.contract_type) : null,
+    ]);
+  }
+  if ("contract_resolution" in p) {
+    contractFields.push([
+      "contract_resolution",
       p.contract_resolution != null ? String(p.contract_resolution) : null,
-      String(p.payment_method ?? "cash"),
-      String(p.payment_status ?? "paid"),
-      p.amount_paid != null ? Number(p.amount_paid) : null,
-      p.change_amount != null ? Number(p.change_amount) : 0,
-      p.payment_reference != null ? String(p.payment_reference) : null,
-      p.prescription_id != null ? String(p.prescription_id) : null,
-      p.prescription_number != null ? String(p.prescription_number) : null,
-      p.prescriber_name != null ? String(p.prescriber_name) : null,
-      String(p.cashier_id ?? e.authored_by),
-      p.pharmacist_id != null ? String(p.pharmacist_id) : null,
-      p.insurance_claim_number != null ? String(p.insurance_claim_number) : null,
-      p.patient_copay_amount != null ? Number(p.patient_copay_amount) : null,
-      p.insurance_covered_amount != null ? Number(p.insurance_covered_amount) : null,
-      p.insurance_verified ? 1 : 0,
-      p.insurance_verified_at != null ? String(p.insurance_verified_at) : null,
-      p.insurance_verified_by != null ? String(p.insurance_verified_by) : null,
-      p.notes != null ? String(p.notes) : null,
-      String(p.status ?? "completed"),
-      p.receipt_printed ? 1 : 0,
-      p.receipt_emailed ? 1 : 0,
-      JSON.stringify(items),
-      items.length,
-      e.authored_at ?? now,
-    ]
-  );
-
-  // Deduct drug_batches via FEFO batch changes.
-  const batchChanges = (p.batch_changes ?? []) as Array<Record<string, unknown>>;
-  for (const bc of batchChanges) {
-    await db.execute(
-      `UPDATE drug_batches
-          SET remaining_quantity = MAX(0, remaining_quantity - $1)
-        WHERE id = $2`,
-      [Number(bc.quantity_used ?? 0), String(bc.batch_id)]
-    );
+    ]);
   }
 
-  // branch_inventory.quantity is NOT decremented here. The batch rows above
-  // already had their remaining_quantity reduced, and for any (branch, drug)
-  // this device holds batches for, quantity is DERIVED from them. Deducting
-  // here as well is what made a replayed sale double-charge stock.
-  const branchId = String(p.branch_id ?? e.branch_id);
-  const touched: Array<{ branchId: string; drugId: string }> = [];
-  for (const item of items) {
-    if (item.drug_id != null && item.quantity != null) {
-      touched.push({ branchId, drugId: String(item.drug_id) });
+  const statements: DbTransactionStatement[] = [];
+
+  if (existing.length > 0) {
+    const fields: Array<[string, unknown]> = [
+      ...contractFields,
+      ["stock_effect_state", targetState],
+    ];
+    if (items.length > 0) {
+      fields.push(["items_json", incomingItems], ["items_count", items.length]);
     }
+    fields.push(["updated_at", e.authored_at ?? now]);
+
+    const setClauses = fields
+      .map(([name], index) => `${name} = $${index + 1}`)
+      .join(", ");
+    statements.push({
+      sql: `UPDATE sales SET ${setClauses} WHERE id = $${fields.length + 1}`,
+      values: [...fields.map(([, value]) => value), saleId],
+      expectedRows: 1,
+      errorMessage: `Sale ${saleId} disappeared while applying its create event.`,
+    });
+  } else {
+    statements.push({
+      sql: `INSERT INTO sales
+         (id, organization_id, branch_id, sale_number, customer_id, customer_name,
+          subtotal, discount_amount, tax_amount, total_amount,
+          price_contract_id, contract_name, contract_discount_percentage,
+          contract_type, contract_resolution,
+          payment_method, payment_status, amount_paid, change_amount,
+          payment_reference, prescription_id, prescription_number, prescriber_name,
+          cashier_id, pharmacist_id,
+          insurance_claim_number, patient_copay_amount, insurance_covered_amount,
+          insurance_verified, insurance_verified_at, insurance_verified_by,
+          notes, status, receipt_printed, receipt_emailed,
+          items_json, items_count, stock_effect_state,
+          sync_status, sync_version, synced_at, updated_at, created_at)
+       VALUES
+         ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
+          $20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,
+          $36,$37,$38,'synced',1,NULL,$39,$39)`,
+      values: [
+        saleId,
+        String(p.organization_id ?? e.org_id),
+        branchId,
+        p.sale_number != null ? String(p.sale_number) : "",
+        p.customer_id != null ? String(p.customer_id) : null,
+        p.customer_name != null ? String(p.customer_name) : null,
+        Number(p.subtotal ?? 0),
+        Number(p.discount_amount ?? 0),
+        Number(p.tax_amount ?? 0),
+        Number(p.total_amount ?? 0),
+        p.price_contract_id != null ? String(p.price_contract_id) : null,
+        p.contract_name != null ? String(p.contract_name) : null,
+        p.contract_discount_percentage != null ? Number(p.contract_discount_percentage) : null,
+        p.contract_type != null ? String(p.contract_type) : null,
+        p.contract_resolution != null ? String(p.contract_resolution) : null,
+        String(p.payment_method ?? "cash"),
+        String(p.payment_status ?? "paid"),
+        p.amount_paid != null ? Number(p.amount_paid) : null,
+        p.change_amount != null ? Number(p.change_amount) : 0,
+        p.payment_reference != null ? String(p.payment_reference) : null,
+        p.prescription_id != null ? String(p.prescription_id) : null,
+        p.prescription_number != null ? String(p.prescription_number) : null,
+        p.prescriber_name != null ? String(p.prescriber_name) : null,
+        String(p.cashier_id ?? e.authored_by),
+        p.pharmacist_id != null ? String(p.pharmacist_id) : null,
+        p.insurance_claim_number != null ? String(p.insurance_claim_number) : null,
+        p.patient_copay_amount != null ? Number(p.patient_copay_amount) : null,
+        p.insurance_covered_amount != null ? Number(p.insurance_covered_amount) : null,
+        p.insurance_verified ? 1 : 0,
+        p.insurance_verified_at != null ? String(p.insurance_verified_at) : null,
+        p.insurance_verified_by != null ? String(p.insurance_verified_by) : null,
+        p.notes != null ? String(p.notes) : null,
+        String(p.status ?? "completed"),
+        p.receipt_printed ? 1 : 0,
+        p.receipt_emailed ? 1 : 0,
+        incomingItems,
+        items.length,
+        targetState,
+        e.authored_at ?? now,
+      ],
+      expectedRows: 1,
+      errorMessage: `Sale ${saleId} already exists with a different projection.`,
+    });
   }
-  // Derives quantity and recomputes sellable_quantity in one step.
-  await refreshQuantitiesForPairs(db, touched);
+
+  if (shouldApplyStock) {
+    for (const change of stockChanges) {
+      statements.push({
+        sql: `UPDATE drug_batches
+                SET remaining_quantity = remaining_quantity - $1,
+                    updated_at = $2
+              WHERE id = $3
+                AND remaining_quantity >= $1`,
+        values: [change.quantity, e.authored_at ?? now, change.batchId],
+        expectedRows: 1,
+        errorMessage:
+          `Batch ${change.batchId} is missing or has insufficient remaining ` +
+          `quantity; sale ${saleId} was not applied locally.`,
+      });
+    }
+
+    const touched: Array<{ branchId: string; drugId: string }> = [];
+    for (const item of items) {
+      if (item.drug_id != null && item.quantity != null) {
+        touched.push({ branchId, drugId: String(item.drug_id) });
+      }
+    }
+    const batchIds = stockChanges.map((change) => change.batchId);
+    if (batchIds.length > 0) {
+      const placeholders = batchIds.map((_, index) => `$${index + 1}`).join(",");
+      const owners = await db.select<{ drug_id: string }[]>(
+        `SELECT DISTINCT drug_id FROM drug_batches WHERE id IN (${placeholders})`,
+        batchIds
+      );
+      for (const owner of owners) {
+        touched.push({ branchId, drugId: String(owner.drug_id) });
+      }
+    }
+    statements.push(...buildRefreshQuantityStatements(touched));
+  }
+
+  await executeStatements(db, statements);
 }
 
 async function _saleVoided(db: Db, e: EventEnvelope): Promise<void> {

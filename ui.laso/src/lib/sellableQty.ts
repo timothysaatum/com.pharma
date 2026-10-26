@@ -36,7 +36,7 @@
  * column is never stale.
  */
 
-import type { Database } from "@/lib/localDb";
+import type { Database, DbTransactionStatement } from "@/lib/localDb";
 
 /** ISO date (YYYY-MM-DD) used for the batch expiry comparison. */
 function todayIso(): string {
@@ -244,6 +244,83 @@ export async function recomputeQuantityFromBatches(
       WHERE branch_id = $3 AND drug_id = $4`,
     [derived, new Date().toISOString(), branchId, drugId]
   );
+}
+
+
+/**
+ * SQL form of {@link refreshQuantities} for callers that must apply the batch
+ * mutation and the derived stock write in one transaction. The statements are
+ * ordered: quantity first, then sellable_quantity, so the second sees the first.
+ */
+export function buildRefreshQuantityStatements(
+  pairs: Array<{ branchId: string; drugId: string }>,
+  options: SellableOptions = {},
+): DbTransactionStatement[] {
+  const statements: DbTransactionStatement[] = [];
+  const seen = new Set<string>();
+  const now = new Date().toISOString();
+  const today = todayIso();
+  const terminalId = options.excludeTerminalId ?? currentTerminalId();
+
+  for (const { branchId, drugId } of pairs) {
+    if (!branchId || !drugId) continue;
+    const key = `${branchId}::${drugId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    statements.push({
+      sql: `UPDATE branch_inventory
+               SET quantity = (
+                 SELECT COALESCE(SUM(remaining_quantity), 0)
+                   FROM drug_batches
+                  WHERE branch_id = $1
+                    AND drug_id = $2
+                    AND remaining_quantity > 0
+               ),
+               updated_at = $3
+             WHERE branch_id = $1
+               AND drug_id = $2
+               AND EXISTS (
+                 SELECT 1 FROM drug_batches
+                  WHERE branch_id = $1 AND drug_id = $2
+               )`,
+      values: [branchId, drugId, now],
+    });
+
+    statements.push({
+      sql: `UPDATE branch_inventory
+               SET sellable_quantity = MAX(0,
+                 (CASE
+                   WHEN EXISTS (
+                     SELECT 1 FROM drug_batches
+                      WHERE branch_id = $1 AND drug_id = $2
+                   )
+                   THEN (
+                     SELECT COALESCE(SUM(remaining_quantity), 0)
+                       FROM drug_batches
+                      WHERE branch_id = $1
+                        AND drug_id = $2
+                        AND remaining_quantity > 0
+                        AND (expiry_date IS NULL OR expiry_date >= $3)
+                   )
+                   ELSE quantity
+                 END)
+                 - (
+                   SELECT COALESCE(SUM(leased_quantity - consumed_quantity), 0)
+                     FROM stock_leases
+                    WHERE branch_id = $1
+                      AND drug_id = $2
+                      AND status = 'active'
+                      AND expires_at > $4
+                      AND terminal_id != $5
+                 )
+               )
+             WHERE branch_id = $1 AND drug_id = $2`,
+      values: [branchId, drugId, today, now, terminalId],
+    });
+  }
+
+  return statements;
 }
 
 /**

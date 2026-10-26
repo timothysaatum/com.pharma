@@ -15,9 +15,10 @@
  *   7. "New Sale" clears cart and resets state
  *
  * Offline:
- *   When offline, the sale is written to local SQLite via writeLocal.sale()
- *   and queued for sync. The UI shows a banner indicating offline mode.
- *   Contract list is read from local price_contracts table.
+ *   When offline, the sale is written atomically to local SQLite via
+ *   offlineSalesManager.recordSaleTransaction() and queued for sync. The UI
+ *   shows a banner indicating offline mode. Contract list is read from the
+ *   local price_contracts table.
  *
  * Security:
  *   - Only users with process_sales permission reach this page (RequireAuth)

@@ -9,7 +9,15 @@
  * Real localDb migration chain, real writers, no mocks.
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import { installRealDb, rawDb, resetTables } from "@/lib/__tests__/realDb";
+
+import type { Sale } from "@/types";
+import {
+  insertBatch,
+  insertInventory,
+  installRealDb,
+  rawDb,
+  resetTables,
+} from "@/lib/__tests__/realDb";
 
 const ORG = "2d060ef8-a302-447c-91f4-b2fd30268341";
 const BRANCH = "72b2433d-120b-42a2-918b-e6dfcf176b1a";
@@ -101,7 +109,28 @@ function prescription(id = RX, customerId = CUSTOMER) {
   } as never;
 }
 
-function sale(customerId: string | null = CUSTOMER, prescriptionId: string | null = RX) {
+function saleItem() {
+  return {
+    id: "item-1",
+    sale_id: SALE,
+    drug_id: DRUG,
+    drug_name: "Test Drug",
+    quantity: 1,
+    unit_price: 10,
+    subtotal: 10,
+    discount_amount: 0,
+    tax_amount: 0,
+    total_price: 10,
+    batch_id: null,
+    created_at: NOW,
+    updated_at: NOW,
+  } as never;
+}
+
+function sale(
+  customerId: string | null = CUSTOMER,
+  prescriptionId: string | null = RX,
+): Omit<Sale, "sync_status" | "sync_version"> & { id: string } {
   return {
     id: SALE,
     organization_id: ORG,
@@ -118,10 +147,10 @@ function sale(customerId: string | null = CUSTOMER, prescriptionId: string | nul
     change_amount: 0,
     prescription_id: prescriptionId,
     status: "completed",
-    items: [],
+    items: [saleItem()],
     created_at: NOW,
     updated_at: NOW,
-  } as never;
+  } as unknown as Omit<Sale, "sync_status" | "sync_version"> & { id: string };
 }
 
 function purchaseOrder() {
@@ -176,6 +205,9 @@ beforeEach(async () => {
     "sales",
     "purchase_orders",
     "drug_batches",
+    "branch_inventory",
+    "offline_sales",
+    "applied_events",
     "audit_logs",
   ]);
 });
@@ -199,7 +231,17 @@ describe("local write dependency declarations", () => {
 
     await writeLocal.customer(customer(), "create", BRANCH);
     await writeLocal.prescription(prescription());
-    await writeLocal.sale(sale());
+    insertInventory(rawDb(), { drugId: DRUG, quantity: 10, sellable: 10 });
+    insertBatch(rawDb(), { drugId: DRUG, remaining: 10 });
+    const { offlineSalesManager } = await import("@/lib/offlineSalesManager");
+    const saleRecord = sale();
+    const result = await offlineSalesManager.recordSaleTransaction(
+      saleRecord,
+      saleRecord.items ?? [],
+      [{ drug_id: DRUG, delta: -1 }],
+      `sale:${SALE}`,
+    );
+    expect(result).toEqual({ success: true, saleId: SALE });
 
     const rows = await outbox();
     const customerCreated = rows.find((row) => row.event_type === "customer_created")!;

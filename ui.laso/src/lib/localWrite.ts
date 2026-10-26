@@ -9,10 +9,10 @@
  *   import { writeLocal } from "@/lib/localWrite";
  *
  *   const sale = { id: crypto.randomUUID(), ... };
- *   await writeLocal.sale(sale);
- *   // → written to local DB + added to sync_queue
+ *   await offlineSalesManager.recordSaleTransaction(sale, items, deltas, key);
+ *   // → written to local DB atomically, then queued as a protocol-v2 event
  *
- * The sync engine picks up sync_queue entries on next online cycle.
+ * The sync engine picks up outbox events on the next online cycle.
  */
 
 import { getDb, appendToOutbox, getOutboxTailHash, getVersionVector, bumpVector } from "@/lib/localDb";
@@ -93,6 +93,7 @@ export const SALE_COLUMNS = new Set([
     "receipt_emailed",
     "items_json",
     "items_count",
+    "stock_effect_state",
     "sync_status",
     "sync_version",
     "synced_at",
@@ -185,6 +186,7 @@ export function buildLocalSalePayload(
         total_amount: sanitizeNumber((saleData as Record<string, unknown>).total_amount),
         items_json: JSON.stringify(items),
         items_count: items.reduce((sum, item) => sum + (item?.quantity ?? 0), 0),
+        stock_effect_state: "applied",
         insurance_verified: (saleData as Record<string, unknown>).insurance_verified ? 1 : 0,
         receipt_printed: (saleData as Record<string, unknown>).receipt_printed ? 1 : 0,
         receipt_emailed: (saleData as Record<string, unknown>).receipt_emailed ? 1 : 0,
@@ -900,33 +902,6 @@ export const writeLocal = {
         );
     },
 
-    sale: async (
-        sale: Omit<Sale, "sync_status" | "sync_version"> & { id: string }
-    ): Promise<void> => {
-        const items = sale.items ?? [];
-        const now = new Date().toISOString();
-        const dependencies = await resolveSaleDependencies(sale);
-        const payload = buildLocalSalePayload(sale, items, now);
-        await upsertLocal("sales", payload as Record<string, unknown>);
-
-        await appendOutboxEvent((hashPrev) =>
-            buildSaleCreatedEnvelope(sale, items, now, hashPrev, dependencies)
-        );
-        await writeLocal.auditLog({
-            organization_id: sale.organization_id,
-            action: "create_sale_offline",
-            entity_type: "sales",
-            entity_id: sale.id,
-            user_id: sale.cashier_id,
-            user_full_name: sale.customer_name || "Walk-in Customer",
-            changes: JSON.stringify({
-                sale_number: sale.sale_number,
-                total_amount: payload.total_amount,
-                items_count: payload.items_count,
-            }),
-        });
-    },
-
     /**
      * Add a new drug batch (received stock).
      *
@@ -966,7 +941,31 @@ export const writeLocal = {
     ): Promise<void> => {
         const now = new Date().toISOString();
         await appendOutboxEvent((hashPrev) => buildBranchInventoryEnvelope(branchInventory, operation, now, hashPrev));
-        await upsertLocal("branch_inventory", branchInventory as Record<string, unknown>);
+        const db = await getDb();
+        await db.execute(
+            `INSERT INTO branch_inventory
+               (id, branch_id, drug_id, quantity, reserved_quantity, sellable_quantity,
+                location, selling_price, sync_status, sync_version, synced_at,
+                updated_at, created_at)
+             VALUES ($1, $2, $3, 0, 0, 0, $4, $5, 'pending', $6, NULL, $7, $8)
+             ON CONFLICT(id) DO UPDATE SET
+               location = excluded.location,
+               selling_price = excluded.selling_price,
+               sync_status = 'pending',
+               sync_version = excluded.sync_version,
+               synced_at = NULL,
+               updated_at = excluded.updated_at`,
+            [
+                branchInventory.id,
+                branchInventory.branch_id,
+                branchInventory.drug_id,
+                branchInventory.location ?? null,
+                branchInventory.selling_price ?? null,
+                (branchInventory as { sync_version?: number }).sync_version ?? 1,
+                now,
+                branchInventory.created_at ?? now,
+            ],
+        );
     },
 
     /**
