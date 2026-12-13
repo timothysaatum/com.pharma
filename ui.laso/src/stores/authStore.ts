@@ -58,14 +58,15 @@ function isTokenExpired(token: string): boolean {
     }
 }
 
-function deriveSetupState(user: User): SetupState {
+export function deriveSetupState(user: User): SetupState {
     // Must change password before accessing the app
     if (user.password_change_required) {
         return "needs_pw_change";
     }
 
-    // Super admins without organization context must onboard an org first
-    if (user.is_super_admin && !user.organization_id) {
+    // Platform super admins only onboard organizations; they never operate
+    // inside a branch, so they always enter the onboarding flow.
+    if (user.is_super_admin) {
         return "needs_onboard";
     }
 

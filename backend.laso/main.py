@@ -23,6 +23,7 @@ from app.core.config import get_settings
 from app.core.logging_config import configure_logging
 from app.core.middleware_config import register_middleware
 from app.core.exception_handlers import register_exception_handlers
+from app.core.schema_guard import SchemaStateError, assert_schema_at_head
 from app.db.session import engine
 from app.api.v1 import router as v1_router
 
@@ -30,7 +31,6 @@ from app.api.v1 import router as v1_router
 settings = get_settings()
 configure_logging(settings.ENVIRONMENT)
 logger = logging.getLogger(__name__)
-
 
 
 # ── Application lifecycle ──────────────────────────────────────────────────────
@@ -48,29 +48,51 @@ async def lifespan(app: FastAPI):
         async with engine.begin() as conn:
             await conn.execute(text("SELECT 1"))
             logger.info("Database connection established")
-
-        from app.db.session import is_sqlite
-
-        if not is_sqlite:
-            async with engine.begin() as conn:
-                await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
-                logger.info("PostgreSQL extensions verified")
-
-        from app.db.base import Base
-        if settings.ENVIRONMENT.lower() == "development":
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-                if not is_sqlite:
-                    await conn.execute(text(
-                        "CREATE INDEX IF NOT EXISTS idx_drug_search "
-                        "ON drugs USING gin (search_vector gin_trgm_ops)"
-                    ))
-            logger.info("Database tables created/verified (development mode)")
-        else:
-            logger.info("Skipping auto-migration in production — use Alembic instead")
     except Exception as e:
         logger.error("Database connection failed: %s", e)
         raise
+
+    from app.db.session import is_sqlite
+
+    environment = settings.ENVIRONMENT.lower()
+    is_development = environment == "development"
+    is_test = environment == "test"
+
+    if not is_sqlite:
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+            logger.info("PostgreSQL extensions verified")
+        except Exception as e:
+            logger.error("PostgreSQL extension setup failed: %s", e)
+            raise
+
+        if is_test:
+            logger.info("Test environment: skipping Alembic head check")
+        else:
+            try:
+                async with engine.begin() as conn:
+                    schema_head = await assert_schema_at_head(conn)
+            except SchemaStateError as e:
+                logger.critical("%s", e)
+                raise
+            logger.info("Database schema verified at Alembic head %s", schema_head)
+
+    from app.db.base import Base
+    if is_sqlite:
+        if is_development:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            logger.info("SQLite schema created/verified (development mode)")
+    elif is_development:
+        async with engine.begin() as conn:
+            await conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS idx_drug_search "
+                "ON drugs USING gin (search_vector gin_trgm_ops)"
+            ))
+        logger.info("PostgreSQL schema verified; create_all disabled")
+    elif not is_test:
+        logger.info("Production schema verified; create_all disabled")
 
     try:
         from app.utils.notifications import setup_notifications, EmailConfig, ArkeselConfig

@@ -20,6 +20,8 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           script: |
+            set -eu
+
             # Go to your project folder on the server
             cd /home/ubuntu/laso
 
@@ -30,12 +32,20 @@ jobs:
             source /home/ubuntu/com.pharamaenv/bin/activate
 
             # Install any new dependencies
-            pip install -r requirements.txt
+            pip install -r backend.laso/requirements.txt
 
-            # Run database migrations
+            # Run database migrations before the new code can serve traffic
+            cd backend.laso
             alembic upgrade head
 
-            # Restart the backend service
+            # Restart the backend service only after the migration succeeds
             sudo systemctl restart backend.atlas.service
+            systemctl is-active --quiet backend.atlas.service
+
+            # Fail the deploy if the new process cannot serve traffic
+            curl --fail --silent --show-error \
+              --retry 10 --retry-delay 2 --retry-connrefused \
+              --max-time 5 \
+              http://127.0.0.1:8000/health/deep > /dev/null
 
             echo "Backend deployed successfully!"

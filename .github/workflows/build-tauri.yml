@@ -122,4 +122,5 @@ jobs:
           generateReleaseNotes: true
           releaseDraft: true   # Creates a draft release — you review before publishing
           prerelease: false
+          updaterJsonPreferNsis: true
           args: ${{ matrix.args }}

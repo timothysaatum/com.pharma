@@ -61,16 +61,18 @@ DATABASE_URL=sqlite+aiosqlite:///./laso.sqlite3
 SECRET_KEY=your-secret-key
 ```
 
-Run the backend locally:
+Run the backend locally from the repository root:
 
 ```bash
-cd backend.laso
-uvicorn main:app --reload --host 0.0.0.0 --port 8000
+cd ..
+./start_backend.sh
 ```
 
-### 2. Database Migrations
+`start_backend.sh` runs `alembic upgrade head` before starting uvicorn. Starting
+with `python main.py` or `uvicorn main:app` directly also works, but the server
+now refuses to start when PostgreSQL is not at the Alembic head.
 
-If you use Alembic migrations:
+### 2. Database Migrations
 
 ```bash
 cd backend.laso

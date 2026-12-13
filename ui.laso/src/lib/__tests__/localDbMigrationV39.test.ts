@@ -77,4 +77,19 @@ describe("migration v39 stock_effect_state", () => {
     expect(state("legacy-sale")).toBe("unknown");
     expect(state("new-sale")).toBe("pending");
   });
+
+  it("applies when sales_crr is absent, as on the affected device", async () => {
+    rawDb().exec("DROP INDEX IF EXISTS idx_sales_stock_effect_state");
+    rawDb().exec("ALTER TABLE sales DROP COLUMN stock_effect_state");
+    rawDb().exec("DROP TABLE IF EXISTS sales_crr");
+    rawDb().exec("PRAGMA user_version = 38");
+
+    insertSale("legacy-no-crr", "LEGACY-NO-CRR");
+
+    await migrateV39(await getDb());
+
+    expect(columns("sales")).toContain("stock_effect_state");
+    expect(columns("sales_crr")).toEqual([]);
+    expect(state("legacy-no-crr")).toBe("unknown");
+  });
 });
