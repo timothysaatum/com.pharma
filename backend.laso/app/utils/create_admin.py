@@ -57,6 +57,7 @@ async def create_initial_admin():
                 user.is_super_admin = True
                 user.is_active = True
                 user.failed_login_attempts = 0
+                user.failed_login_window_started_at = None
                 user.account_locked_until = None
                 await db.commit()
                 print(f"User '{user.username}' is now a super admin.")

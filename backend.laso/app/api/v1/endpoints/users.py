@@ -393,6 +393,7 @@ async def unlock_user(
 
     user.account_locked_until = None
     user.failed_login_attempts = 0
+    user.failed_login_window_started_at = None
     user.updated_at = datetime.now(timezone.utc)
 
     await db.commit()
@@ -407,7 +408,11 @@ async def unlock_user(
         user_id=current_user.id,
         entity_type="user",
         entity_id=user.id,
-        changes={"account_locked_until": None, "failed_login_attempts": 0},
+        changes={
+            "account_locked_until": None,
+            "failed_login_attempts": 0,
+            "failed_login_window_started_at": None,
+        },
         ip_address=ip,
         user_agent=ua,
     )

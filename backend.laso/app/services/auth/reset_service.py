@@ -99,6 +99,7 @@ class ResetService:
         user.reset_token_hash = None
         user.reset_token_expires_at = None
         user.failed_login_attempts = 0
+        user.failed_login_window_started_at = None
         user.account_locked_until = None
 
         from app.services.auth.auth_service import AuthService

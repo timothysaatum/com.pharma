@@ -187,6 +187,11 @@ class User(Base, TimestampMixin, SyncTrackingMixin, SoftDeleteMixin):
         DateTime(timezone=True),
         comment="Account lock after failed attempts"
     )
+
+    failed_login_window_started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        comment="Start of the current failed-login attempt window"
+    )
     
     password_changed_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)

@@ -94,7 +94,33 @@ class AuthService:
         await db.refresh(user)
 
         return user
-    
+
+    @staticmethod
+    def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    @staticmethod
+    def _record_failed_attempt(user: User, now: datetime) -> bool:
+        window = timedelta(minutes=settings.LOGIN_ATTEMPT_WINDOW_MINUTES)
+        window_started = AuthService._as_utc(user.failed_login_window_started_at)
+
+        if window_started is None or (now - window_started) > window:
+            user.failed_login_window_started_at = now
+            user.failed_login_attempts = 0
+
+        user.failed_login_attempts += 1
+
+        if user.failed_login_attempts >= settings.MAX_LOGIN_ATTEMPTS:
+            user.account_locked_until = now + timedelta(
+                minutes=settings.ACCOUNT_LOCKOUT_DURATION_MINUTES
+            )
+            return True
+        return False
+
     @staticmethod
     async def authenticate_user(
         db: AsyncSession,
@@ -125,6 +151,7 @@ class AuthService:
                 User.username == login_data.username,
                 User.deleted_at.is_(None)
             )
+            .with_for_update()
         )
         user = result.scalar_one_or_none()
         
@@ -137,34 +164,21 @@ class AuthService:
         
         if not user:
             raise auth_error
-        
-        # Check if account is locked — use generic message to prevent enumeration
-        if user.account_locked_until and user.account_locked_until > datetime.now(timezone.utc):
+
+        now = datetime.now(timezone.utc)
+        locked_until = AuthService._as_utc(user.account_locked_until)
+
+        if locked_until and locked_until > now:
             raise auth_error
-        
-        if user.account_locked_until:
+
+        if locked_until:
             user.account_locked_until = None
             user.failed_login_attempts = 0
-        
-        # Verify password
+            user.failed_login_window_started_at = None
+
         if not verify_password(login_data.password, user.password_hash):
-            # Check if the attempt window has expired — reset counter
-            window = timedelta(minutes=settings.LOGIN_ATTEMPT_WINDOW_MINUTES)
-            if user.last_login and (datetime.now(timezone.utc) - user.last_login) > window:
-                user.failed_login_attempts = 0
-            
-            # Increment failed attempts
-            user.failed_login_attempts += 1
-            
-            was_locked = False
-            # Lock account if too many failures within the window
-            if user.failed_login_attempts >= settings.MAX_LOGIN_ATTEMPTS:
-                user.account_locked_until = datetime.now(timezone.utc) + timedelta(
-                    minutes=settings.ACCOUNT_LOCKOUT_DURATION_MINUTES
-                )
-                was_locked = True
-            
-            # Audit: failed login attempt
+            was_locked = AuthService._record_failed_attempt(user, now)
+
             await AuditService.log(
                 db, user.organization_id,
                 action="login_failed",
@@ -208,17 +222,7 @@ class AuthService:
                 totp_secret = user.two_factor_secret  # legacy plaintext TOTP secret, re-encrypted below after verification
             if not verify_totp(totp_secret, login_data.totp_code):
                 now = datetime.now(timezone.utc)
-                window = timedelta(minutes=settings.LOGIN_ATTEMPT_WINDOW_MINUTES)
-                if user.last_login and (now - user.last_login) > window:
-                    user.failed_login_attempts = 0
-
-                user.failed_login_attempts += 1
-                was_locked = False
-                if user.failed_login_attempts >= settings.MAX_LOGIN_ATTEMPTS:
-                    user.account_locked_until = now + timedelta(
-                        minutes=settings.ACCOUNT_LOCKOUT_DURATION_MINUTES
-                    )
-                    was_locked = True
+                was_locked = AuthService._record_failed_attempt(user, now)
 
                 await AuditService.log(
                     db, user.organization_id,
@@ -245,6 +249,7 @@ class AuthService:
 
         # Reset failed attempts on successful login
         user.failed_login_attempts = 0
+        user.failed_login_window_started_at = None
         user.account_locked_until = None
         user.last_login = datetime.now(timezone.utc)
         
