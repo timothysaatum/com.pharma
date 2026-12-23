@@ -13,7 +13,7 @@ import pytest_asyncio
 import uuid
 from decimal import Decimal
 from datetime import date, datetime, timedelta
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, StaticPool
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 
@@ -62,14 +62,21 @@ _assert_not_production_database(DATABASE_URL_TEST)
 @pytest_asyncio.fixture(scope="function")
 async def db():
     engine_kwargs = {}
+    pool_class = NullPool
     if DATABASE_URL_TEST.startswith("postgresql"):
         engine_kwargs["connect_args"] = {
             "server_settings": {
                 "search_path": os.environ.get("TEST_DATABASE_SCHEMA", "public")
             }
         }
+    elif DATABASE_URL_TEST in (
+        "sqlite+aiosqlite:///:memory:",
+        "sqlite+aiosqlite://",
+    ):
+        pool_class = StaticPool
+        engine_kwargs["connect_args"] = {"check_same_thread": False}
 
-    engine = create_async_engine(DATABASE_URL_TEST, poolclass=NullPool, **engine_kwargs)
+    engine = create_async_engine(DATABASE_URL_TEST, poolclass=pool_class, **engine_kwargs)
     postgres_only_indexes = []
     if DATABASE_URL_TEST.startswith("postgresql"):
         for table in Base.metadata.tables.values():
