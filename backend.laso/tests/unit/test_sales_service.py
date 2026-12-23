@@ -3,6 +3,8 @@ Comprehensive test suite for Sales Service
 Tests cover: process_sale, refund_sale, cancel_sale operations
 """
 
+import asyncio
+import os
 import pytest
 import pytest_asyncio
 from datetime import date, datetime, timezone, timedelta
@@ -10,7 +12,7 @@ from decimal import Decimal
 import uuid
 from fastapi import HTTPException
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from app.models.sales.sales_model import Sale, SaleItem, SaleItemBatchAllocation
@@ -488,8 +490,9 @@ class TestProcessSale:
 
         assert "Insufficient non-expired batch stock" in str(exc.value)
 
-    async def test_process_sale_with_prescription(self, db: AsyncSession, setup_test_data):
-        """Test sale of prescription drug requires valid prescription."""
+    @pytest.mark.parametrize("refills_allowed", [0, 1, 2])
+    async def test_process_sale_with_prescription(self, db: AsyncSession, setup_test_data, refills_allowed):
+        """Initial fill leaves the prescribed refill allowance untouched."""
         org, branch, user, drugs, customer = setup_test_data
         
         # Mark drug as requiring prescription
@@ -505,8 +508,8 @@ class TestProcessSale:
             issue_date=date.today(),
             expiry_date=date.today() + timedelta(days=30),
             medications=[{"drug_id": str(drugs[0].id), "quantity": 10}],
-            refills_allowed=2,
-            refills_remaining=2,
+            refills_allowed=refills_allowed,
+            refills_remaining=refills_allowed,
             status="active",
             organization_id=org.id,
             branch_id=branch.id,
@@ -567,6 +570,181 @@ class TestProcessSale:
 
         response = await SalesService.process_sale(db, sale_data, user)
         assert response.success
+
+        await db.refresh(rx)
+        assert rx.refills_remaining == refills_allowed
+
+        sale_items = (
+            await db.execute(
+                select(SaleItem).where(SaleItem.sale_id == response.sale.id)
+            )
+        ).scalars().all()
+        partial_refund = RefundSaleRequest(
+            reason="Partial prescription return",
+            items_to_refund=[{
+                "sale_item_id": sale_items[0].id,
+                "quantity": 1,
+                "reason": "Partial return",
+                "restock": True,
+            }],
+            refund_amount=Decimal("100.00"),
+            refund_method="cash",
+            manager_approval_user_id=user.id,
+        )
+        await SalesService.refund_sale(db, response.sale.id, partial_refund, user)
+        await db.refresh(rx)
+        assert rx.refills_remaining == refills_allowed
+        assert rx.status == ("active" if refills_allowed else "filled")
+
+        if refills_allowed == 0:
+            initial_sale = await db.get(Sale, response.sale.id)
+            complete_the_split_return = RefundSaleRequest(
+                reason="Complete split prescription return",
+                items_to_refund=[{
+                    "sale_item_id": sale_items[0].id,
+                    "quantity": sale_items[0].quantity - 1,
+                    "reason": "Remaining return",
+                    "restock": True,
+                }],
+                refund_amount=Decimal("200.00"),
+                refund_method="cash",
+                manager_approval_user_id=user.id,
+            )
+            await SalesService.refund_sale(
+                db, response.sale.id, complete_the_split_return, user
+            )
+            await db.refresh(rx)
+            await db.refresh(initial_sale)
+            assert initial_sale.prescription_dispense_reversed is True
+            assert rx.refills_remaining == 0
+            assert rx.status == "active"
+
+            reissued_initial_fill = await SalesService.process_sale(
+                db, sale_data, user
+            )
+            assert reissued_initial_fill.success
+            await db.refresh(rx)
+            assert rx.refills_remaining == 0
+            assert rx.status == "filled"
+
+        last_refill = None
+        for remaining in range(refills_allowed - 1, -1, -1):
+            last_refill = await SalesService.process_sale(db, sale_data, user)
+            assert last_refill.success
+            await db.refresh(rx)
+            assert rx.refills_remaining == remaining
+
+        with pytest.raises(HTTPException) as exc_info:
+            await SalesService.process_sale(db, sale_data, user)
+        assert exc_info.value.status_code == 400
+
+        if last_refill is not None:
+            refill_items = (
+                await db.execute(
+                    select(SaleItem).where(
+                        SaleItem.sale_id == last_refill.sale.id
+                    )
+                )
+            ).scalars().all()
+            full_refund = RefundSaleRequest(
+                reason="Complete prescription return",
+                items_to_refund=[{
+                    "sale_item_id": refill_items[0].id,
+                    "quantity": refill_items[0].quantity,
+                    "reason": "Full return",
+                    "restock": True,
+                }],
+                refund_amount=last_refill.sale.total_amount,
+                refund_method="cash",
+                manager_approval_user_id=user.id,
+            )
+            await SalesService.refund_sale(db, last_refill.sale.id, full_refund, user)
+            await db.refresh(rx)
+            assert rx.refills_remaining == 1
+            assert rx.status == "active"
+
+    @pytest.mark.skipif(
+        not os.environ.get("TEST_DATABASE_URL", "").startswith("postgresql"),
+        reason="row-lock concurrency needs a disposable PostgreSQL database",
+    )
+    async def test_concurrent_refills_cannot_overdraw_last_refill(
+        self, db: AsyncSession, setup_test_data
+    ):
+        org, branch, user, drugs, customer = setup_test_data
+        drug = drugs[0]
+        drug.requires_prescription = True
+        rx = Prescription(
+            id=uuid.uuid4(),
+            customer_id=customer.id,
+            prescription_number="RX-CONCURRENT-REFILL",
+            prescriber_name="Dr. Smith",
+            issue_date=date.today(),
+            expiry_date=date.today() + timedelta(days=30),
+            medications=[{"drug_id": str(drug.id), "quantity": 10}],
+            refills_allowed=1,
+            refills_remaining=1,
+            status="active",
+            organization_id=org.id,
+            branch_id=branch.id,
+        )
+        inventory = BranchInventory(
+            id=uuid.uuid4(), branch_id=branch.id, drug_id=drug.id,
+            quantity=50, reserved_quantity=0, selling_price=Decimal("100.00"),
+        )
+        batch = DrugBatch(
+            id=uuid.uuid4(), drug_id=drug.id, branch_id=branch.id,
+            batch_number="RX-CONCURRENT", expiry_date=date.today() + timedelta(days=365),
+            quantity=50, remaining_quantity=50,
+        )
+        contract = PriceContract(
+            id=uuid.uuid4(), organization_id=org.id,
+            contract_code="STD-RX-CONCURRENT", contract_name="Standard",
+            contract_type="standard", effective_from=date.today() - timedelta(days=1),
+            status="active", is_active=True, created_by=user.id,
+        )
+        db.add_all([rx, inventory, batch, contract])
+        await db.commit()
+
+        sale_data = SaleCreate(
+            branch_id=branch.id,
+            price_contract_id=contract.id,
+            customer_id=customer.id,
+            items=[SaleItemCreate(drug_id=drug.id, quantity=1)],
+            payment_method="cash",
+            amount_paid=Decimal("100.00"),
+            prescription_id=rx.id,
+        )
+        initial = await SalesService.process_sale(db, sale_data, user)
+        assert initial.success
+        await db.refresh(rx)
+        assert rx.refills_remaining == 1
+
+        session_factory = async_sessionmaker(db.bind, expire_on_commit=False)
+
+        async def attempt_refill():
+            async with session_factory() as session:
+                session_user = (
+                    await session.execute(
+                        select(User)
+                        .options(selectinload(User.roles))
+                        .where(User.id == user.id)
+                    )
+                ).scalar_one()
+                request = sale_data.model_copy(
+                    update={"client_sale_id": uuid.uuid4()}
+                )
+                try:
+                    await SalesService.process_sale(session, request, session_user)
+                    return "completed"
+                except HTTPException as exc:
+                    await session.rollback()
+                    return exc.status_code
+
+        outcomes = await asyncio.gather(attempt_refill(), attempt_refill())
+        assert outcomes.count("completed") == 1
+        assert outcomes.count(400) == 1
+        await db.refresh(rx)
+        assert rx.refills_remaining == 0
 
     async def test_process_sale_rejects_prescription_drug_not_on_prescription(
         self,

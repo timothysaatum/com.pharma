@@ -74,6 +74,8 @@ class PrescriptionProjector(Projector):
         if etype in ("prescription_updated", "prescription_cancelled",
                      "prescription_refill_used"):
             return await _validate_mutation(event, db)
+        if etype == "prescription_dispense_reversed":
+            return await _validate_dispense_reversed(event, db)
         return ProjectorResult(
             status=ProjectorStatus.REJECTED_PERMANENT,
             error_code="unknown_event_type",
@@ -92,6 +94,8 @@ class PrescriptionProjector(Projector):
             await _apply_cancelled(event, db)
         elif etype == "prescription_refill_used":
             await _apply_refill_used(event, db)
+        elif etype == "prescription_dispense_reversed":
+            await _apply_dispense_reversed(event, db)
         else:
             raise RuntimeError(
                 f"PrescriptionProjector.apply reached with unhandled "
@@ -171,6 +175,73 @@ async def _validate_mutation(
             "Client must declare prescription_created as a dependency.",
         )
     return ProjectorResult(status=ProjectorStatus.OK)
+
+
+async def _validate_dispense_reversed(
+    event: EventEnvelope, db: AsyncSession
+) -> ProjectorResult:
+    p = event.payload
+    if p.get("source") != "online_refund" or not p.get("sale_id"):
+        return _reject(
+            "invalid_dispense_reversal",
+            "prescription_dispense_reversed must reference a verified online refund",
+        )
+    try:
+        allowed = int(p["refills_allowed"])
+        remaining = int(p["refills_remaining"])
+    except (KeyError, TypeError, ValueError):
+        return _reject(
+            "invalid_refills",
+            "prescription_dispense_reversed must include integer refill state",
+        )
+    if remaining < 0 or remaining > allowed or p.get("status") not in _VALID_STATUSES:
+        return _reject(
+            "invalid_refills",
+            "prescription_dispense_reversed contains invalid refill state",
+        )
+
+    row = (
+        await db.execute(
+            text(
+                "SELECT id FROM sales"
+                " WHERE id = :sale_id"
+                "   AND organization_id = :org_id"
+                "   AND prescription_id = :rx_id"
+                "   AND prescription_dispense_reversed IS TRUE"
+            ),
+            {
+                "sale_id": str(p["sale_id"]),
+                "org_id": str(event.org_id),
+                "rx_id": str(event.aggregate_id),
+            },
+        )
+    ).first()
+    if row is None:
+        return _reject(
+            "unverified_dispense_reversal",
+            "The referenced sale is not marked as a fully reversed prescription dispense",
+        )
+    prescription_state = (
+        await db.execute(
+            text(
+                "SELECT refills_allowed, refills_remaining, status"
+                " FROM prescriptions"
+                " WHERE id = :rx_id AND organization_id = :org_id"
+            ),
+            {"rx_id": str(event.aggregate_id), "org_id": str(event.org_id)},
+        )
+    ).first()
+    if (
+        prescription_state is None
+        or int(prescription_state.refills_allowed) != allowed
+        or int(prescription_state.refills_remaining) != remaining
+        or prescription_state.status != p.get("status")
+    ):
+        return _reject(
+            "prescription_state_mismatch",
+            "Reversal event state does not match the server prescription state",
+        )
+    return await _validate_mutation(event, db)
 
 
 def _reject(code: str, message: str) -> ProjectorResult:
@@ -345,6 +416,37 @@ async def _apply_refill_used(event: EventEnvelope, db: AsyncSession) -> None:
             "verified_by": verified_by,
             "verified_at": _parse_dt(p.get("verified_at")),
             "updated_at": event.authored_at,
+        },
+    )
+
+
+async def _apply_dispense_reversed(
+    event: EventEnvelope, db: AsyncSession
+) -> None:
+    p = event.payload
+    await db.execute(
+        text("""
+            UPDATE prescriptions
+               SET refills_remaining = :refills_remaining,
+                   status = :status,
+                   last_refill_date = :last_refill_date,
+                   verified_by = :verified_by,
+                   verified_at = :verified_at,
+                   updated_at = :updated_at,
+                   sync_version = sync_version + 1,
+                   sync_status = 'synced'
+             WHERE id = :rx_id
+               AND organization_id = :org_id
+        """),
+        {
+            "refills_remaining": int(p["refills_remaining"]),
+            "status": p["status"],
+            "last_refill_date": _parse_date(p.get("last_refill_date")),
+            "verified_by": _uuid_str_or_none(p.get("verified_by")),
+            "verified_at": _parse_dt(p.get("verified_at")),
+            "updated_at": event.authored_at,
+            "rx_id": str(event.aggregate_id),
+            "org_id": str(event.org_id),
         },
     )
 

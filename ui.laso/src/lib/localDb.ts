@@ -186,7 +186,7 @@ async function initDb(): Promise<Database> {
 
 /** Highest schema version this build knows how to migrate to. Bump this
  * alongside adding a new migrate_vN. */
-const MAX_KNOWN_SCHEMA_VERSION = 39;
+const MAX_KNOWN_SCHEMA_VERSION = 40;
 
 /**
  * One-time repair for devices whose local DB was left in the specific
@@ -322,6 +322,7 @@ export async function runMigrations(db: Database): Promise<void> {
         if (user_version < 37) await migrate_v37(db);
         if (user_version < 38) await migrate_v38(db);
         if (user_version < 39) await migrate_v39(db);
+        if (user_version < 40) await migrate_v40(db);
         await ensureAuditLogSchema(db);
         await ensurePrescriptionSchema(db);
     } catch (e) {
@@ -541,6 +542,7 @@ async function migrate_v1(db: Database): Promise<void> {
       insurance_verified_by         TEXT,
       notes                         TEXT,
       status                        TEXT NOT NULL DEFAULT 'completed',
+      prescription_dispense_reversed INTEGER NOT NULL DEFAULT 0,
       cancelled_at                  TEXT,
       cancelled_by                  TEXT,
       cancellation_reason           TEXT,
@@ -3120,6 +3122,31 @@ export async function migrate_v39(db: Database): Promise<void> {
       "CREATE INDEX IF NOT EXISTS idx_sales_stock_effect_state ON sales (stock_effect_state)",
     );
     await db.execute("PRAGMA user_version = 39");
+    await db.execute("COMMIT");
+  } catch (error) {
+    await db.execute("ROLLBACK");
+    throw error;
+  }
+}
+
+/**
+ * Tracks prescription-sale reversals confirmed by the server. Without this
+ * marker, an initial dispense that was fully returned and restocked would
+ * still look like a prior dispense to the offline checkout guard.
+ */
+export async function migrate_v40(db: Database): Promise<void> {
+  await db.execute("BEGIN IMMEDIATE");
+  try {
+    for (const table of ["sales", "sales_crr"]) {
+      const columns = await db.select<{ name: string }[]>(`PRAGMA table_info(${table})`);
+      if (columns.length === 0) continue;
+      if (!columns.some((column) => column.name === "prescription_dispense_reversed")) {
+        await db.execute(
+          `ALTER TABLE ${table} ADD COLUMN prescription_dispense_reversed INTEGER NOT NULL DEFAULT 0`,
+        );
+      }
+    }
+    await db.execute("PRAGMA user_version = 40");
     await db.execute("COMMIT");
   } catch (error) {
     await db.execute("ROLLBACK");

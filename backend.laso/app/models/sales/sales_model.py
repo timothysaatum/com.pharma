@@ -249,6 +249,14 @@ class Sale(Base, TimestampMixin, SyncTrackingMixin):
     # ==================== ADDITIONAL INFORMATION ====================
     
     notes: Mapped[Optional[str]] = mapped_column(Text)
+
+    prescription_dispense_reversed: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+        comment="Whether all prescription items on this sale were refunded and restocked",
+    )
     
     # Sale status
     status: Mapped[str] = mapped_column(

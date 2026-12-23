@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -38,6 +38,7 @@ from app.models.inventory.branch_inventory import (
     DrugBatch,
     StockAdjustment,
 )
+from app.models.inventory.ledger import InventoryMovement
 from app.models.inventory.inventory_model import Drug
 from app.models.pharmacy.pharmacy_model import Branch, Organization
 from app.models.prescriptions.prescription_model import Prescription
@@ -58,6 +59,7 @@ from app.services.sync.eventlog.refill_event_id import (
 from app.services.sync.eventlog.stock_emitter import (
     StockEventEmitter,
     publish_stock_change,
+    deterministic_event_id,
 )
 from app.schemas.event_envelope import AggregateType
 from app.schemas.sales_schemas import (
@@ -482,7 +484,7 @@ class SalesService:
                         Prescription.id == sale_data.prescription_id,
                         Prescription.organization_id == user.organization_id,
                         Prescription.customer_id == sale_data.customer_id,
-                    )
+                    ).with_for_update()
                 )
                 prescription = rx_res.scalar_one_or_none()
                 if not prescription:
@@ -507,7 +509,20 @@ class SalesService:
                         ),
                     )
 
-                if prescription.refills_remaining <= 0:
+                # refills_allowed counts refills after the initial dispense,
+                # not the initial dispense itself. Count historical linked
+                # sales while holding the prescription row lock so concurrent
+                # checkouts cannot both consume the last refill.
+                prior_dispense_count = await db.scalar(
+                    select(func.count(Sale.id)).where(
+                        Sale.prescription_id == prescription.id,
+                        Sale.organization_id == prescription.organization_id,
+                        Sale.status.in_(("completed", "partially_refunded", "refunded")),
+                        Sale.prescription_dispense_reversed.is_(False),
+                    )
+                )
+                is_initial_dispense = not prior_dispense_count
+                if not is_initial_dispense and prescription.refills_remaining <= 0:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail="No refills remaining on this prescription.",
@@ -1149,12 +1164,15 @@ class SalesService:
             # a plain dict taken while the ORM object is still in the session.
             _rx_refill_snapshot: Optional[Dict[str, Any]] = None
             if prescription:
-                prescription.refills_remaining -= 1
-                prescription.last_refill_date   = date.today()
+                if not is_initial_dispense:
+                    prescription.refills_remaining -= 1
+                    prescription.last_refill_date = date.today()
                 prescription.verified_by        = user.id
                 prescription.verified_at        = datetime.now(timezone.utc)
                 prescription.status = (
-                    "filled" if prescription.refills_remaining == 0 else "active"
+                    "filled"
+                    if prescription.refills_remaining == 0
+                    else "active"
                 )
                 prescription.updated_at = datetime.now(timezone.utc)
                 prescription.mark_as_pending_sync()
@@ -1674,7 +1692,25 @@ class SalesService:
             sale.updated_at = datetime.now(timezone.utc)
             sale.mark_as_pending_sync()
 
-            # Restore prescription refill if this sale was prescription-linked
+            # Record returned quantities for every sale, including ordinary
+            # non-prescription sales. This state also prevents a later refund
+            # from exceeding the original sold quantity.
+            previously_refunded = {
+                item.id: int(item.refunded_quantity or 0)
+                for item in locked_items
+            }
+            for refund_item in refund_data.items_to_refund:
+                sale_item = sale_item_map[refund_item.sale_item_id]
+                sale_item.refunded_quantity = (
+                    previously_refunded[sale_item.id] + refund_item.quantity
+                )
+                sale_item.updated_at = datetime.now(timezone.utc)
+
+            # A prescription dispense is reversed only after every prescribed
+            # line on this sale has been fully refunded and restocked. Partial
+            # refunds and financial refunds where medicine was not returned do
+            # not authorize another dispense.
+            _rx_reversal_snapshot: Optional[Dict[str, Any]] = None
             if sale.prescription_id:
                 presc_res = await db.execute(
                     select(Prescription)
@@ -1685,22 +1721,87 @@ class SalesService:
                     .with_for_update()
                 )
                 prescription = presc_res.scalar_one_or_none()
-                if prescription and prescription.refills_remaining < prescription.refills_allowed:
-                    prescription.refills_remaining += 1
+
+                rx_lines = [item for item in sale.items if item.requires_prescription]
+                prescription_dispense_reversed = bool(rx_lines)
+                for item in rx_lines:
+                    if int(item.refunded_quantity or 0) < item.quantity:
+                        prescription_dispense_reversed = False
+                        break
+
+                    previously_restocked = await db.scalar(
+                        select(func.coalesce(func.sum(InventoryMovement.quantity_change), 0)).where(
+                            InventoryMovement.organization_id == sale.organization_id,
+                            InventoryMovement.source_type == "sale",
+                            InventoryMovement.source_id == sale.id,
+                            InventoryMovement.source_line_id == item.id,
+                            InventoryMovement.movement_type == "refund",
+                        )
+                    )
+                    restock_in_this_refund = sum(
+                        refund_item.quantity
+                        for refund_item in refund_data.items_to_refund
+                        if refund_item.sale_item_id == item.id and refund_item.restock
+                    )
+                    if int(previously_restocked or 0) + restock_in_this_refund < item.quantity:
+                        prescription_dispense_reversed = False
+                        break
+
+                if (
+                    prescription
+                    and prescription_dispense_reversed
+                    and not sale.prescription_dispense_reversed
+                ):
+                    sale.prescription_dispense_reversed = True
+                    sale.mark_as_pending_sync()
+                    previous_dispenses = await db.scalar(
+                        select(func.count(Sale.id)).where(
+                            Sale.prescription_id == prescription.id,
+                            Sale.organization_id == sale.organization_id,
+                            Sale.id != sale.id,
+                            or_(
+                                Sale.created_at < sale.created_at,
+                                and_(
+                                    Sale.created_at == sale.created_at,
+                                    Sale.id < sale.id,
+                                ),
+                            ),
+                            Sale.status.in_(("completed", "partially_refunded", "refunded")),
+                            Sale.prescription_dispense_reversed.is_(False),
+                        )
+                    )
+                    # The initial fill consumes no refill. A reversed later
+                    # dispense restores one, while staying capped at the
+                    # prescribed allowance.
+                    if previous_dispenses and prescription.refills_remaining < prescription.refills_allowed:
+                        prescription.refills_remaining += 1
+                    # A fully reversed initial fill must be available for
+                    # dispensing again even when no refills were prescribed.
                     prescription.status = "active"
                     prescription.updated_at = datetime.now(timezone.utc)
                     prescription.mark_as_pending_sync()
+                    _rx_reversal_snapshot = {
+                        "refills_remaining": prescription.refills_remaining,
+                        "refills_allowed": prescription.refills_allowed,
+                        "status": prescription.status,
+                        "last_refill_date": (
+                            prescription.last_refill_date.isoformat()
+                            if prescription.last_refill_date else None
+                        ),
+                        "verified_by": (
+                            str(prescription.verified_by) if prescription.verified_by else None
+                        ),
+                        "verified_at": (
+                            prescription.verified_at.isoformat()
+                            if prescription.verified_at else None
+                        ),
+                    }
 
             inventory_restored = 0
             batches_restored   = 0
 
             for refund_item in refund_data.items_to_refund:
                 sale_item = sale_item_map[refund_item.sale_item_id]
-                sale_item.refunded_quantity = int(
-                    sale_item.refunded_quantity or 0
-                ) + refund_item.quantity
-                sale_item.updated_at = datetime.now(timezone.utc)
-
                 allocations_res = await db.execute(
                     select(SaleItemBatchAllocation)
                     .where(SaleItemBatchAllocation.sale_item_id == sale_item.id)
@@ -2007,6 +2108,30 @@ class SalesService:
                     # Published as an event, so not "pending with nothing behind
                     # it".
                     customer.mark_as_synced()
+
+        if _rx_reversal_snapshot is not None and prescription is not None:
+            await StockEventEmitter.emit_in_transaction(
+                db,
+                org_id=sale.organization_id,
+                event_type="prescription_dispense_reversed",
+                aggregate_type=AggregateType.PRESCRIPTION,
+                aggregate_id=prescription.id,
+                event_id=deterministic_event_id(
+                    "prescription_dispense_reversed",
+                    prescription.id,
+                    sale.id,
+                ),
+                payload={
+                    "prescription_id": str(prescription.id),
+                    "sale_id": str(sale.id),
+                    "organization_id": str(sale.organization_id),
+                    "branch_id": str(sale.branch_id),
+                    **_rx_reversal_snapshot,
+                    "source": "online_refund",
+                },
+                authored_by=user.id,
+                branch_id=sale.branch_id,
+            )
 
         # 8. Commit
         await db.commit()

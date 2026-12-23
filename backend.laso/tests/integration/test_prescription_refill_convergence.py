@@ -294,12 +294,10 @@ async def refill_events(db, org_id, rx_id):
 # ── S-B: offline sale synced to the server ────────────────────────────────────
 
 
-async def test_sb_offline_sale_sync_decrements_the_server_counter(db, world):
-    """REGRESSION. Was: server refills_remaining unchanged at 2.
+async def test_sb_offline_initial_fill_does_not_consume_a_refill(db, world):
+    """An initial dispense is not a refill, including when synced offline.
 
-    An offline dispense decremented the DEVICE's copy only, so the server's
-    Prescriptions page showed the prescription as untouched and the server's own
-    refill guard could never fire.
+    The server still records the sale and its absolute prescription state event.
     """
     db.add(make_prescription(world["org_id"], world["branch_id"], world["customer_id"],
                              allowed=2, remaining=2))
@@ -317,9 +315,9 @@ async def test_sb_offline_sale_sync_decrements_the_server_counter(db, world):
 
     row = await rx_row(db, RX)
     assert await sale_count(db, RX) == 1, "the sale itself must always be recorded"
-    assert row["refills_remaining"] == 1, "server counter must follow the dispense"
+    assert row["refills_remaining"] == 2, "the initial fill consumes no refill"
     assert row["status"] == "active"
-    assert row["last_refill_date"] == date.today()
+    assert row["last_refill_date"] is None
 
 
 async def test_sb_emits_the_refill_event_with_absolute_state(db, world):
@@ -343,12 +341,41 @@ async def test_sb_emits_the_refill_event_with_absolute_state(db, world):
     assert e["sale_id"] == str(SALE_A)
     assert e["prescription_id"] == str(RX)
     # Absolute post-state so a device converges instead of applying a delta.
-    assert e["refills_remaining"] == 1
+    assert e["refills_remaining"] == 2
     assert e["refills_allowed"] == 2
     assert e["status"] == "active"
+    assert e["last_refill_date"] is None
     assert e["source"] == "offline_sale_sync"
     assert e["over_dispensed"] is False
     assert e["event_id"] == prescription_refill_used_event_id(RX, SALE_A)
+
+
+async def test_sb_zero_refill_initial_fill_is_not_reported_as_over_dispense(db, world):
+    db.add(make_prescription(
+        world["org_id"], world["branch_id"], world["customer_id"],
+        allowed=0, remaining=0,
+    ))
+    await db.commit()
+
+    await SaleProjector().apply(
+        envelope(
+            "sale_created", AggregateType.SALE, SALE_A,
+            offline_sale_payload(
+                world["org_id"], world["branch_id"], world["customer_id"],
+                RX, "ZERO-REFILL-INITIAL", cashier=world["user_id"],
+            ),
+            world["org_id"], world["branch_id"], world["user_id"],
+        ),
+        db,
+    )
+    await db.commit()
+
+    row = await rx_row(db, RX)
+    assert row["refills_remaining"] == 0
+    assert row["status"] == "filled"
+    event = (await refill_events(db, world["org_id"], RX))[0]
+    assert event["over_dispensed"] is False
+    assert event["refills_remaining"] == 0
 
 
 # ── S-C: two stale devices, same prescription ─────────────────────────────────
@@ -391,11 +418,10 @@ def capture_emitting_logger(name: str):
 
 
 async def test_sc_over_dispense_is_recorded_and_clamps(db, world):
-    """REGRESSION. Was: both dispenses accepted silently, counter still 2.
+    """A first fill, one refill, then one over-dispense are distinguished.
 
-    Now the second dispense clamps at 0 and the over-dispense is recorded three
-    ways: a structured ERROR log, `over_dispensed` in the event payload, and the
-    pre-state in `status_before`/`refills_before`.
+    The over-dispense is recorded three ways: a structured ERROR log,
+    `over_dispensed` in the event payload, and pre-state in status/refill fields.
     """
     db.add(make_prescription(world["org_id"], world["branch_id"], world["customer_id"],
                              allowed=1, remaining=1))
@@ -406,7 +432,7 @@ async def test_sc_over_dispense_is_recorded_and_clamps(db, world):
     sale_logger = "app.services.sync.eventlog.projectors.sale"
 
     with capture_emitting_logger(sale_logger) as captured:
-        for n, sale_id in enumerate((SALE_A, SALE_B), start=1):
+        for n, sale_id in enumerate((SALE_A, SALE_B, SALE_C), start=1):
             await sp.apply(
                 envelope("sale_created", AggregateType.SALE, sale_id,
                          offline_sale_payload(world["org_id"], world["branch_id"],
@@ -419,18 +445,22 @@ async def test_sc_over_dispense_is_recorded_and_clamps(db, world):
 
     row = await rx_row(db, RX)
     # Both sales exist: the medicine left the shelf twice.
-    assert await sale_count(db, RX) == 2
+    assert await sale_count(db, RX) == 3
     # Clamped at 0, never negative — check_refills_remaining holds.
     assert row["refills_remaining"] == 0
     assert row["status"] == "filled"
 
     evs = await refill_events(db, world["org_id"], RX)
-    assert len(evs) == 2, "one event per dispense, even the over-dispensed one"
+    assert len(evs) == 3, "one event per dispense, even the over-dispensed one"
     assert evs[0]["over_dispensed"] is False
-    assert evs[1]["over_dispensed"] is True, "second dispense must be flagged"
-    assert evs[1]["refills_before"] == 0
+    assert evs[0]["refills_remaining"] == 1, "the first sale is the initial fill"
+    assert evs[1]["over_dispensed"] is False, "the allowed refill must succeed"
+    assert evs[1]["refills_before"] == 1
     assert evs[1]["refills_remaining"] == 0
-    assert evs[1]["status_before"] == "filled"
+    assert evs[2]["over_dispensed"] is True, "the third dispense must be flagged"
+    assert evs[2]["refills_before"] == 0
+    assert evs[2]["refills_remaining"] == 0
+    assert evs[2]["status_before"] == "filled"
 
     assert any("OVER-DISPENSE" in r.getMessage() for r in captured), (
         "the over-dispense must reach the log stream. The projector logs it at "
@@ -517,14 +547,14 @@ async def test_sd_replaying_a_sale_changes_nothing(db, world):
                   world["org_id"], world["branch_id"], world["user_id"])
     await sp.apply(ev, db)
     await db.commit()
-    assert (await rx_row(db, RX))["refills_remaining"] == 2
+    assert (await rx_row(db, RX))["refills_remaining"] == 3
     assert len(await refill_events(db, world["org_id"], RX)) == 1
 
     for _ in range(3):
         await sp.apply(ev, db)
         await db.commit()
 
-    assert (await rx_row(db, RX))["refills_remaining"] == 2, "must not drift"
+    assert (await rx_row(db, RX))["refills_remaining"] == 3, "must not drift"
     assert len(await refill_events(db, world["org_id"], RX)) == 1, "no new event"
 
 

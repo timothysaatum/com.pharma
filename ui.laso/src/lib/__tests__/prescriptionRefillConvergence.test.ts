@@ -23,6 +23,7 @@ import { installRealDb, rawDb } from "@/lib/__tests__/realDb";
 
 const ORG = "2d060ef8-a302-447c-91f4-b2fd30268341";
 const BRANCH = "72b2433d-120b-42a2-918b-e6dfcf176b1a";
+const OTHER_BRANCH = "11111111-2222-3333-4444-555555555555";
 const RX = "dddddddd-1111-2222-3333-444444444444";
 const RX_DRUG = "bbbbbbbb-1111-2222-3333-444444444444";
 
@@ -69,6 +70,67 @@ async function saleCount(rxId = RX): Promise<number> {
         [rxId]
     );
     return rows[0]?.n ?? 0;
+}
+
+async function seedPriorDispense(rxId = RX): Promise<void> {
+    const id = `prior-${crypto.randomUUID()}`;
+    await (await db()).execute(
+        `INSERT INTO sales
+           (id, organization_id, branch_id, sale_number, subtotal, total_amount,
+            cashier_id, prescription_id, status, updated_at, created_at)
+         VALUES ($1,$2,$3,$4,30,30,'cashier-1',$5,'completed',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+        [id, ORG, BRANCH, `PRIOR-${id}`, rxId]
+    );
+}
+
+async function offlineSaleCount(): Promise<number> {
+    const rows = await (await db()).select<{ n: number }[]>(
+        "SELECT COUNT(*) AS n FROM offline_sales"
+    );
+    return rows[0]?.n ?? 0;
+}
+
+async function attemptSale(id: string = crypto.randomUUID()) {
+    const { offlineSalesManager } = await import("@/lib/offlineSalesManager");
+    return offlineSalesManager.recordSaleTransaction(
+        {
+            id,
+            organization_id: ORG,
+            branch_id: BRANCH,
+            sale_number: `OFF-${id}`,
+            customer_id: "cust-1",
+            customer_name: "Test Patient",
+            cashier_id: "cashier-1",
+            pharmacist_id: null,
+            payment_method: "cash",
+            payment_status: "completed",
+            subtotal: 30,
+            discount_amount: 0,
+            tax_amount: 0,
+            total_amount: 30,
+            amount_paid: 30,
+            change_amount: 0,
+            prescription_id: RX,
+            status: "completed",
+        } as never,
+        [{
+            id: `item-${id}`,
+            sale_id: id,
+            drug_id: RX_DRUG,
+            drug_name: "Gebedol",
+            drug_sku: "SKU",
+            quantity: 3,
+            unit_price: 10,
+            discount_amount: 0,
+            subtotal: 30,
+            total_price: 30,
+            batch_id: null,
+            requires_prescription: true,
+            prescription_verified: true,
+        }] as never,
+        [{ drug_id: RX_DRUG, delta: -3 }],
+        `IDEM-${id}`,
+    );
 }
 
 async function appliedEventIds(): Promise<string[]> {
@@ -283,12 +345,42 @@ describe("P1 device: replay and self-echo", () => {
         expect((await rx())?.refills_remaining).toBe(2);
     });
 
+    it("applies a fully reversed initial fill without inventing a refill", async () => {
+        const { applyEventLocally } = await import("@/lib/localProjectors");
+        await applyEventLocally(
+            rxCreated({ refills_allowed: 0, refills_remaining: 0, status: "filled" })
+        );
+
+        const reversal = envelope(
+            "prescription_dispense_reversed",
+            "prescription",
+            RX,
+            {
+                sale_id: "sale-reversed-initial",
+                source: "online_refund",
+                refills_allowed: 0,
+                refills_remaining: 0,
+                status: "active",
+                last_refill_date: null,
+                verified_by: null,
+                verified_at: null,
+            },
+            "REVERSAL1",
+        );
+        await applyEventLocally(reversal);
+        await applyEventLocally(reversal);
+
+        expect((await rx())?.status).toBe("active");
+        expect((await rx())?.refills_remaining).toBe(0);
+    });
+
     it("the server's echo of THIS device's offline sale does not decrement twice", async () => {
         const { applyEventLocally } = await import("@/lib/localProjectors");
         const { offlineSalesManager } = await import("@/lib/offlineSalesManager");
         const { prescriptionRefillUsedEventId } = await import("@/lib/refillEventId");
 
         await applyEventLocally(rxCreated());
+        await seedPriorDispense();
 
         const saleId = "eeeeeeee-1111-2222-3333-444444444444";
         const res = await offlineSalesManager.recordSaleTransaction(
@@ -331,7 +423,8 @@ describe("P1 device: replay and self-echo", () => {
         );
         expect((res as { success: boolean }).success).toBe(true);
 
-        // The device decremented once, locally.
+        // This sale is a refill because an earlier completed dispense exists.
+        // The device decrements once, locally.
         expect((await rx())?.refills_remaining).toBe(2);
         expect((await rx())?.last_refill_date).not.toBeNull();
 
@@ -466,7 +559,7 @@ describe("P1 device: replay and self-echo", () => {
 });
 
 describe("P1 device: the offline transaction still records the sale", () => {
-    it("keeps the sale row linked and the counter decremented once", async () => {
+    it("keeps the initial sale row linked without consuming a refill", async () => {
         const { applyEventLocally } = await import("@/lib/localProjectors");
         const { offlineSalesManager } = await import("@/lib/offlineSalesManager");
         await applyEventLocally(rxCreated());
@@ -500,6 +593,213 @@ describe("P1 device: the offline transaction still records the sale", () => {
             "IDEM-4"
         );
         expect(await saleCount()).toBe(1);
+        expect((await rx())?.refills_remaining).toBe(3);
+    });
+
+    it("allows an initial offline fill when zero refills are prescribed", async () => {
+        const { applyEventLocally } = await import("@/lib/localProjectors");
+        const { offlineSalesManager } = await import("@/lib/offlineSalesManager");
+        await applyEventLocally(rxCreated({ refills_allowed: 0, refills_remaining: 0 }));
+
+        const result = await offlineSalesManager.recordSaleTransaction(
+            {
+                id: "sale-zero-refills",
+                organization_id: ORG,
+                branch_id: BRANCH,
+                sale_number: "OFF-ZERO-REFILLS",
+                customer_id: "cust-1",
+                cashier_id: "cashier-1",
+                payment_method: "cash",
+                payment_status: "completed",
+                total_amount: 30,
+                subtotal: 30,
+                discount_amount: 0,
+                tax_amount: 0,
+                amount_paid: 30,
+                change_amount: 0,
+                prescription_id: RX,
+                status: "completed",
+            } as never,
+            [{
+                drug_id: RX_DRUG, drug_name: "Gebedol", drug_sku: "SKU", quantity: 3,
+                unit_price: 10, discount_amount: 0, subtotal: 30, total_price: 30,
+                batch_id: null, requires_prescription: true, prescription_verified: true,
+            }] as never,
+            [{ drug_id: RX_DRUG, delta: -3 }],
+            "IDEM-ZERO-REFILLS",
+        );
+
+        expect(result.success).toBe(true);
+        expect((await rx())?.refills_remaining).toBe(0);
+        expect((await rx())?.status).toBe("filled");
+        expect(await saleCount()).toBe(1);
+    });
+});
+
+describe("P1 device: prescription guard failures are diagnosed without partial writes", () => {
+    it("reports a missing prescription", async () => {
+        const result = await attemptSale("sale-rx-missing");
+
+        expect(result).toMatchObject({
+            success: false,
+            code: "prescription_not_found",
+        });
+        expect(result.success ? "" : result.error).toContain("was not found");
+        expect(await offlineSaleCount()).toBe(0);
+        expect(await saleCount()).toBe(0);
+    });
+
+    it("reports a prescription owned by another branch", async () => {
+        const { applyEventLocally } = await import("@/lib/localProjectors");
+        await applyEventLocally(rxCreated({ branch_id: OTHER_BRANCH }));
+
+        const result = await attemptSale("sale-rx-wrong-branch");
+
+        expect(result).toMatchObject({
+            success: false,
+            code: "prescription_wrong_branch",
+        });
+        expect(result.success ? "" : result.error).toContain(OTHER_BRANCH);
+        expect(result.success ? "" : result.error).toContain(BRANCH);
+        expect(await offlineSaleCount()).toBe(0);
+        expect(await saleCount()).toBe(0);
+    });
+
+    it("reports an inactive prescription", async () => {
+        const { applyEventLocally } = await import("@/lib/localProjectors");
+        await applyEventLocally(rxCreated({ status: "filled" }));
+
+        const result = await attemptSale("sale-rx-inactive");
+
+        expect(result).toMatchObject({
+            success: false,
+            code: "prescription_inactive",
+        });
+        expect(result.success ? "" : result.error).toContain("filled");
+        expect(await offlineSaleCount()).toBe(0);
+        expect(await saleCount()).toBe(0);
+    });
+
+    it("reports exhausted refills after a prior dispense", async () => {
+        const { applyEventLocally } = await import("@/lib/localProjectors");
+        await applyEventLocally(
+            rxCreated({ refills_allowed: 1, refills_remaining: 0, status: "active" })
+        );
+        await seedPriorDispense();
+
+        const result = await attemptSale("sale-rx-out-of-refills");
+
+        expect(result).toMatchObject({
+            success: false,
+            code: "prescription_out_of_refills",
+        });
+        expect(result.success ? "" : result.error).toContain("1 prior dispense");
+        expect(await offlineSaleCount()).toBe(0);
+    });
+
+    it("records an initial fill after an accepted local prescription round-trips through sync", async () => {
+        const { writeLocal } = await import("@/lib/localWrite");
+        const { applyEventLocally } = await import("@/lib/localProjectors");
+        const { localRead } = await import("@/lib/localRead");
+        const nowIso = new Date().toISOString();
+        await writeLocal.prescription({
+            id: RX,
+            organization_id: ORG,
+            branch_id: BRANCH,
+            prescription_number: "RX-LOCAL-ROUNDTRIP",
+            customer_id: "cust-1",
+            prescriber_name: "Dr. Test",
+            prescriber_license: "MED-1",
+            prescriber_phone: null,
+            prescriber_address: "Clinic",
+            issue_date: "2026-10-01",
+            expiry_date: "2030-12-01",
+            medications: [{
+                drug_id: RX_DRUG,
+                drug_name: "Gebedol",
+                dosage: "5mg",
+                frequency: "bd",
+                duration: "7d",
+                quantity: 3,
+            }],
+            diagnosis: null,
+            notes: null,
+            special_instructions: null,
+            refills_allowed: 3,
+            refills_remaining: 3,
+            status: "active",
+            verified_by: null,
+            verified_at: null,
+            created_offline_at: nowIso,
+            synced_at: null,
+            last_refill_date: null,
+            created_at: nowIso,
+            updated_at: nowIso,
+        } as never);
+
+        const outboxRows = await (await db()).select<Array<{
+            event_id: string;
+            aggregate_id: string;
+            payload: string;
+        }>>(
+            `SELECT event_id, aggregate_id, payload
+               FROM event_outbox
+              WHERE aggregate_type = 'prescription' AND aggregate_id = $1`,
+            [RX],
+        );
+        expect(outboxRows).toHaveLength(1);
+        expect(outboxRows[0].aggregate_id).toBe(RX);
+
+        await (await db()).execute(
+            `UPDATE event_outbox
+                SET status = 'accepted'
+              WHERE event_id = $1`,
+            [outboxRows[0].event_id],
+        );
+        await applyEventLocally(
+            envelope(
+                "prescription_created",
+                "prescription",
+                outboxRows[0].aggregate_id,
+                JSON.parse(outboxRows[0].payload),
+                outboxRows[0].event_id,
+            ),
+        );
+
+        const rows = await (await db()).select<Array<Record<string, unknown>>>(
+            "SELECT * FROM prescriptions WHERE id = $1",
+            [RX],
+        );
+        expect(rows).toHaveLength(1);
+        await writeLocal.cachePrescriptions([{
+            ...rows[0],
+            medications: JSON.parse(String(rows[0].medications)),
+            created_offline_at: null,
+            synced_at: nowIso,
+        }] as never);
+
+        const search = await localRead.searchPrescriptions(
+            {
+                customer_id: "cust-1",
+                status_filter: "active",
+                include_expired: false,
+                branch_id: BRANCH,
+            },
+            1,
+            25,
+        );
+        expect(search.items.map((item: { id: string }) => item.id)).toEqual([RX]);
+        expect((await rx())?.sync_status).toBe("synced");
+
+        const result = await attemptSale("sale-rx-roundtrip");
+
+        expect(result.success).toBe(true);
+        expect((await rx())?.refills_remaining).toBe(3);
+        expect(await saleCount()).toBe(1);
+
+        const refill = await attemptSale("sale-rx-roundtrip-refill");
+        expect(refill.success).toBe(true);
         expect((await rx())?.refills_remaining).toBe(2);
+        expect(await saleCount()).toBe(2);
     });
 });

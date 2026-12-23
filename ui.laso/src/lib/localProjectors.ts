@@ -85,6 +85,9 @@ export async function applyEventLocally(envelope: EventEnvelope): Promise<void> 
     case "prescription_refill_used":
       await _prescriptionRefillUsed(db, envelope);
       break;
+    case "prescription_dispense_reversed":
+      await _prescriptionDispenseReversed(db, envelope);
+      break;
 
     // ── Stock ───────────────────────────────────────────────────────────
     case "stock_adjusted":
@@ -832,6 +835,46 @@ async function _prescriptionRefillUsed(db: Db, e: EventEnvelope): Promise<void> 
   }
 
   await recordGuardedApply(e);
+  emitPrescriptionsChanged();
+}
+
+async function _prescriptionDispenseReversed(db: Db, e: EventEnvelope): Promise<void> {
+  const p = e.payload ?? {};
+  const saleId = typeof p.sale_id === "string" ? p.sale_id : null;
+  const remaining = toOptionalNumber(p.refills_remaining);
+  const status = typeof p.status === "string" ? p.status : null;
+  if (remaining === null || status === null || !saleId) {
+    console.error("Invalid prescription_dispense_reversed event", e.event_id);
+    return;
+  }
+
+  const now = e.authored_at ?? new Date().toISOString();
+  await db.execute(
+    `UPDATE prescriptions
+        SET refills_remaining = $1,
+            status = $2,
+            last_refill_date = $3,
+            verified_by = $4,
+            verified_at = $5,
+            updated_at = $6
+      WHERE id = $7`,
+    [
+      Math.max(0, remaining),
+      status,
+      typeof p.last_refill_date === "string" ? p.last_refill_date : null,
+      typeof p.verified_by === "string" ? p.verified_by : null,
+      typeof p.verified_at === "string" ? p.verified_at : null,
+      now,
+      String(e.aggregate_id),
+    ],
+  );
+  await db.execute(
+    `UPDATE sales
+        SET prescription_dispense_reversed = 1,
+            updated_at = $1
+      WHERE id = $2 AND prescription_id = $3`,
+    [now, saleId, String(e.aggregate_id)],
+  );
   emitPrescriptionsChanged();
 }
 

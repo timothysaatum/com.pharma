@@ -206,7 +206,47 @@ describe("offlineSalesManager atomic checkout", () => {
     expect(mocks.appendOutboxEvent).not.toHaveBeenCalled();
   });
 
-  it("guards prescription ownership, status, and remaining refills in the same transaction", async () => {
+  it("surfaces row diagnostics when the prescription guard fails without a known cause", async () => {
+    mocks.select.mockImplementation(async (sql: string) => {
+      if (sql.includes("FROM prescriptions p")) {
+        return [{
+          id: "rx-1",
+          branch_id: "branch-1",
+          status: "active",
+          refills_remaining: 3,
+          prior_dispenses: 0,
+        }];
+      }
+      if (sql.includes("drug_batches")) {
+        return [{ id: "batch-1", remaining_quantity: 10 }];
+      }
+      return [];
+    });
+    mocks.executeTransaction.mockRejectedValue({
+      message:
+        "Prescription is missing, inactive, out of refills, or belongs to another branch; no part of the sale was recorded.",
+    });
+
+    const result = await offlineSalesManager.recordSaleTransaction(
+      sale({ prescription_id: "rx-1" }),
+      [item()],
+      [{ drug_id: drugId, delta: -2 }],
+      `sale:${saleId}`,
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      code: "prescription_dispense_guard_failed",
+    });
+    expect(result.success ? "" : result.error).toContain("status=active");
+    expect(result.success ? "" : result.error).toContain("prescription_branch_id=branch-1");
+    expect(result.success ? "" : result.error).toContain("sale_branch_id=branch-1");
+    expect(result.success ? "" : result.error).toContain("refills_remaining=3");
+    expect(result.success ? "" : result.error).toContain("prior_dispenses=0");
+    expect(mocks.appendOutboxEvent).not.toHaveBeenCalled();
+  });
+
+  it("allows an initial zero-refill fill but guards later refills atomically", async () => {
     await offlineSalesManager.recordSaleTransaction(
       sale({ prescription_id: "rx-1" }),
       [item()],
@@ -221,9 +261,15 @@ describe("offlineSalesManager atomic checkout", () => {
     const prescriptionStatement = statements.find((statement) =>
       statement.sql.includes("UPDATE prescriptions"),
     )!;
-    expect(prescriptionStatement.sql).toContain("branch_id = $4");
+    expect(prescriptionStatement.sql).toContain("branch_id = $5");
     expect(prescriptionStatement.sql).toContain("status = 'active'");
     expect(prescriptionStatement.sql).toContain("refills_remaining > 0");
-    expect(prescriptionStatement.values.slice(2)).toEqual(["rx-1", "branch-1"]);
+    expect(prescriptionStatement.sql).toContain("id <> $2");
+    expect(prescriptionStatement.sql).toContain("status IN ('completed', 'partially_refunded', 'refunded')");
+    expect(prescriptionStatement.values[0]).toBe("rx-1");
+    expect(prescriptionStatement.values[1]).toBe(saleId);
+    expect(prescriptionStatement.values[2]).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(prescriptionStatement.values[3]).toMatch(/T/);
+    expect(prescriptionStatement.values[4]).toBe("branch-1");
   });
 });

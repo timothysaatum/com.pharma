@@ -725,7 +725,7 @@ async def _apply_prescription_refill(
             text(
                 """
                 SELECT id, status, refills_allowed, refills_remaining,
-                       customer_id
+                       customer_id, last_refill_date
                   FROM prescriptions
                  WHERE id = :rx_id AND organization_id = :org_id
                  FOR UPDATE
@@ -755,11 +755,38 @@ async def _apply_prescription_refill(
     refill_date = event.authored_at.date()
     verified_at = event.authored_at
 
+    prior_dispenses = await db.scalar(
+        text(
+            "SELECT COUNT(*) FROM sales"
+            " WHERE prescription_id = :rx_id"
+            "   AND organization_id = :org_id"
+            "   AND id <> :sale_id"
+            "   AND status IN ('completed', 'partially_refunded', 'refunded')"
+            "   AND prescription_dispense_reversed IS FALSE"
+        ),
+        {"rx_id": rx_id, "org_id": org_id, "sale_id": sale_id},
+    )
+    is_initial_dispense = not prior_dispenses
+
     before_status = row["status"]
     before_remaining = int(row["refills_remaining"])
-    after_remaining = max(0, before_remaining - 1)
-    over_dispensed = before_remaining <= 0 or before_status != "active"
-    after_status = "filled" if after_remaining == 0 else "active"
+    after_remaining = (
+        before_remaining
+        if is_initial_dispense
+        else max(0, before_remaining - 1)
+    )
+    over_dispensed = (
+        before_status != "active"
+        or (not is_initial_dispense and before_remaining <= 0)
+    )
+    after_status = (
+        ("filled" if after_remaining == 0 else before_status)
+        if is_initial_dispense
+        else ("filled" if after_remaining == 0 else "active")
+    )
+    after_last_refill_date = (
+        row["last_refill_date"] if is_initial_dispense else refill_date
+    )
 
     await db.execute(
         text(
@@ -776,7 +803,7 @@ async def _apply_prescription_refill(
         ),
         {
             "after_remaining": after_remaining,
-            "refill_date": refill_date,
+            "refill_date": after_last_refill_date,
             "after_status": after_status,
             "verified_by": pharmacist_id,
             "verified_at": verified_at,
@@ -821,7 +848,8 @@ async def _apply_prescription_refill(
             "refills_remaining": after_remaining,
             "refills_allowed": int(row["refills_allowed"]),
             "status": after_status,
-            "last_refill_date": refill_date.isoformat(),
+            "last_refill_date": after_last_refill_date.isoformat()
+            if after_last_refill_date else None,
             "verified_by": pharmacist_id,
             "verified_at": verified_at.isoformat(),
             "source": "offline_sale_sync",

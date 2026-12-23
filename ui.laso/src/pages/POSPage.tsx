@@ -338,8 +338,8 @@ export default function POSPage() {
 
             if (payload.prescription_id) {
                 const db = await (await import("@/lib/localDb")).getDb();
-                const presResult = await db.select<Array<{ medications: string; refills_remaining: number; status: string; prescription_number: string; prescriber_name: string; prescriber_license: string }>>(
-                    `SELECT medications, refills_remaining, status, prescription_number, prescriber_name, prescriber_license FROM prescriptions WHERE id = $1`,
+                const presResult = await db.select<Array<{ medications: string; refills_remaining: number; status: string; branch_id: string; prescription_number: string; prescriber_name: string; prescriber_license: string }>>(
+                    `SELECT medications, refills_remaining, status, branch_id, prescription_number, prescriber_name, prescriber_license FROM prescriptions WHERE id = $1`,
                     [payload.prescription_id]
                 );
             
@@ -348,13 +348,24 @@ export default function POSPage() {
                     return;
                 }
             
-                const { medications, refills_remaining, status, prescription_number, prescriber_name, prescriber_license } = presResult[0];
+                const { medications, refills_remaining, status, branch_id, prescription_number, prescriber_name, prescriber_license } = presResult[0];
+                if (branch_id !== activeBranchId) {
+                    setCheckoutError("Prescription belongs to another branch and cannot be used for this sale.");
+                    return;
+                }
                 if (status !== "active") {
                     setCheckoutError(`Prescription is ${status} — cannot be used for this sale.`);
                     return;
                 }
-            
-                if (refills_remaining <= 0) {
+
+                const priorDispenses = await db.select<Array<{ count: number | string }>>(
+                    `SELECT COUNT(*) AS count FROM sales
+                     WHERE prescription_id = $1
+                       AND COALESCE(prescription_dispense_reversed, 0) = 0
+                       AND status IN ('completed', 'partially_refunded', 'refunded')`,
+                    [payload.prescription_id]
+                );
+                if (refills_remaining <= 0 && Number(priorDispenses[0]?.count ?? 0) > 0) {
                     setCheckoutError("No refills remaining on this prescription. Please use a different prescription.");
                     return;
                 }

@@ -192,6 +192,7 @@ describe("POSPage prescription validation and customer name", () => {
         medications: JSON.stringify([{ drug_id: "different-drug-id" }]),
         refills_remaining: 3,
         status: "active",
+        branch_id: "branch-1",
         prescription_number: "RX-111",
         prescriber_name: "Dr. Who",
         prescriber_license: "LIC-777",
@@ -216,6 +217,7 @@ describe("POSPage prescription validation and customer name", () => {
         medications: JSON.stringify([{ drug_id: "drug-1" }]),
         refills_remaining: 3,
         status: "active",
+        branch_id: "branch-1",
         prescription_number: "RX-111",
         prescriber_name: "Dr. Who",
         prescriber_license: "LIC-777",
@@ -243,5 +245,74 @@ describe("POSPage prescription validation and customer name", () => {
 
     // Assert item-level prescription_id is populated
     expect(saleItems[0].prescription_id).toBe("rx-123");
+  });
+
+  it("allows the initial fill of an active prescription with zero refills", async () => {
+    mockDb.select.mockImplementation(async (sql: string) => {
+      if (sql.includes("COUNT(*)")) return [{ count: 0 }];
+      return [{
+        medications: JSON.stringify([{ drug_id: "drug-1" }]),
+        refills_remaining: 0,
+        status: "active",
+        branch_id: "branch-1",
+        prescription_number: "RX-ZERO",
+        prescriber_name: "Dr. Who",
+        prescriber_license: "LIC-777",
+      }];
+    });
+    mockRecordSaleTransaction.mockResolvedValue({ success: true, saleId: "sale-zero" });
+
+    render(<POSPage />);
+    fireEvent.click(screen.getByTestId("complete-sale-btn"));
+
+    await waitFor(() => {
+      expect(mockRecordSaleTransaction).toHaveBeenCalled();
+    });
+    expect(screen.queryByTestId("checkout-error")).toBeNull();
+  });
+
+  it("blocks a prescription that belongs to another branch", async () => {
+    mockDb.select.mockResolvedValue([
+      {
+        medications: JSON.stringify([{ drug_id: "drug-1" }]),
+        refills_remaining: 3,
+        status: "active",
+        branch_id: "branch-2",
+        prescription_number: "RX-OTHER-BRANCH",
+        prescriber_name: "Dr. Who",
+        prescriber_license: "LIC-777",
+      }
+    ]);
+
+    render(<POSPage />);
+    fireEvent.click(screen.getByTestId("complete-sale-btn"));
+
+    expect((await screen.findByTestId("checkout-error")).textContent).toContain(
+      "Prescription belongs to another branch",
+    );
+    expect(mockRecordSaleTransaction).not.toHaveBeenCalled();
+  });
+
+  it("blocks a zero-refill prescription after it already has a dispense", async () => {
+    mockDb.select.mockImplementation(async (sql: string) => {
+      if (sql.includes("COUNT(*)")) return [{ count: 1 }];
+      return [{
+        medications: JSON.stringify([{ drug_id: "drug-1" }]),
+        refills_remaining: 0,
+        status: "active",
+        branch_id: "branch-1",
+        prescription_number: "RX-ZERO-USED",
+        prescriber_name: "Dr. Who",
+        prescriber_license: "LIC-777",
+      }];
+    });
+
+    render(<POSPage />);
+    fireEvent.click(screen.getByTestId("complete-sale-btn"));
+
+    expect((await screen.findByTestId("checkout-error")).textContent).toContain(
+      "No refills remaining on this prescription.",
+    );
+    expect(mockRecordSaleTransaction).not.toHaveBeenCalled();
   });
 });

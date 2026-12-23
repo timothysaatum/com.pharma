@@ -29,6 +29,22 @@ import {
 } from "@/lib/refillEventId";
 import type { Sale, SaleItem } from "@/types";
 
+export const PRESCRIPTION_SALE_GUARD_ERROR =
+  "Prescription is missing, inactive, out of refills, or belongs to another branch; no part of the sale was recorded.";
+
+export type PrescriptionSaleFailureCode =
+  | "prescription_not_found"
+  | "prescription_inactive"
+  | "prescription_wrong_branch"
+  | "prescription_out_of_refills"
+  | "prescription_dispense_guard_failed";
+
+export interface OfflineSaleFailure {
+  success: false;
+  error: string;
+  code?: PrescriptionSaleFailureCode;
+}
+
 export interface OfflineSaleRecord {
   id: string;
   sale_data: Record<string, unknown>;
@@ -60,7 +76,7 @@ export class OfflineSalesManager {
     items: SaleItem[],
     inventoryDeltas: Array<{ drug_id: string; delta: number }>,
     idempotencyKey: string
-  ): Promise<{ success: true; saleId: string } | { success: false; error: string }> {
+  ): Promise<{ success: true; saleId: string } | OfflineSaleFailure> {
     const db = await getDb();
     const now = new Date().toISOString();
 
@@ -167,10 +183,103 @@ export class OfflineSalesManager {
       if (replay[0]?.idempotency_key === idempotencyKey) {
         return { success: true, saleId: sale.id };
       }
+
+      const error = this.errorMessage(err);
+      if (sale.prescription_id && error === PRESCRIPTION_SALE_GUARD_ERROR) {
+        const diagnosis = await this.diagnosePrescriptionGuardFailure(db, sale);
+        if (diagnosis) {
+          console.error(
+            `[OfflineSalesManager] prescription_guard_failed code=${diagnosis.code} ` +
+            `sale_id=${sale.id} prescription_id=${sale.prescription_id} ${diagnosis.detail}`
+          );
+          return {
+            success: false,
+            error: diagnosis.error,
+            code: diagnosis.code,
+          };
+        }
+      }
       return {
         success: false,
-        error: this.errorMessage(err),
+        error,
       };
+    }
+  }
+
+  private async diagnosePrescriptionGuardFailure(
+    db: Database,
+    sale: Omit<Sale, "sync_status" | "sync_version"> & { id: string },
+  ): Promise<{
+    code: PrescriptionSaleFailureCode;
+    error: string;
+    detail: string;
+  } | null> {
+    const prescriptionId = sale.prescription_id as string;
+    try {
+      const rows = await db.select<Array<{
+        id: string;
+        branch_id: string | null;
+        status: string | null;
+        refills_remaining: number | null;
+        prior_dispenses: number | string;
+      }>>(
+        `SELECT p.id, p.branch_id, p.status, p.refills_remaining,
+                (SELECT COUNT(*) FROM sales s
+                  WHERE s.prescription_id = $1
+                    AND s.id <> $2
+                    AND COALESCE(s.prescription_dispense_reversed, 0) = 0
+                    AND s.status IN ('completed', 'partially_refunded', 'refunded')
+                ) AS prior_dispenses
+           FROM prescriptions p
+          WHERE p.id = $1`,
+        [prescriptionId, sale.id],
+      );
+      const row = rows[0];
+      if (!row) {
+        return {
+          code: "prescription_not_found",
+          error: `Prescription ${prescriptionId} was not found in the local database; no part of the sale was recorded.`,
+          detail: "row=missing",
+        };
+      }
+      const remaining = Number(row.refills_remaining ?? 0);
+      const prior = Number(row.prior_dispenses ?? 0);
+      const detail =
+        `status=${row.status} prescription_branch_id=${row.branch_id} ` +
+        `sale_branch_id=${sale.branch_id} refills_remaining=${remaining} ` +
+        `prior_dispenses=${prior}`;
+      if (row.branch_id !== sale.branch_id) {
+        return {
+          code: "prescription_wrong_branch",
+          error: `Prescription ${prescriptionId} belongs to branch ${row.branch_id}, not ${sale.branch_id}; no part of the sale was recorded.`,
+          detail,
+        };
+      }
+      if (row.status !== "active") {
+        return {
+          code: "prescription_inactive",
+          error: `Prescription ${prescriptionId} is ${row.status}, not active; no part of the sale was recorded.`,
+          detail,
+        };
+      }
+      if (remaining <= 0 && prior > 0) {
+        return {
+          code: "prescription_out_of_refills",
+          error: `Prescription ${prescriptionId} has no refills remaining after ${prior} prior dispense(s); no part of the sale was recorded.`,
+          detail,
+        };
+      }
+      return {
+        code: "prescription_dispense_guard_failed",
+        error: `Prescription ${prescriptionId} failed its dispensing guard (${detail}); no part of the sale was recorded.`,
+        detail,
+      };
+    } catch (classificationError) {
+      console.error(
+        "[OfflineSalesManager] prescription guard classification failed:",
+        classificationError,
+      );
+      return null;
     }
   }
 
@@ -252,16 +361,53 @@ export class OfflineSalesManager {
     if (sale.prescription_id) {
       statements.push({
         sql: `UPDATE prescriptions
-              SET refills_remaining = refills_remaining - 1,
-                  status = CASE WHEN refills_remaining - 1 = 0 THEN 'filled' ELSE 'active' END,
-                  last_refill_date = $1,
-                  updated_at = $2
-              WHERE id = $3 AND branch_id = $4
-                AND status = 'active' AND refills_remaining > 0`,
-        values: [now.slice(0, 10), now, sale.prescription_id, sale.branch_id],
+              SET refills_remaining = CASE
+                    WHEN EXISTS (
+                      SELECT 1 FROM sales
+                      WHERE prescription_id = $1
+                        AND id <> $2
+                        AND COALESCE(prescription_dispense_reversed, 0) = 0
+                        AND status IN ('completed', 'partially_refunded', 'refunded')
+                    ) THEN refills_remaining - 1
+                    ELSE refills_remaining
+                  END,
+                  status = CASE
+                    WHEN EXISTS (
+                      SELECT 1 FROM sales
+                      WHERE prescription_id = $1
+                        AND id <> $2
+                        AND COALESCE(prescription_dispense_reversed, 0) = 0
+                        AND status IN ('completed', 'partially_refunded', 'refunded')
+                    ) AND refills_remaining <= 1 THEN 'filled'
+                    WHEN refills_remaining = 0 THEN 'filled'
+                    ELSE 'active'
+                  END,
+                  last_refill_date = CASE
+                    WHEN EXISTS (
+                      SELECT 1 FROM sales
+                      WHERE prescription_id = $1
+                        AND id <> $2
+                        AND COALESCE(prescription_dispense_reversed, 0) = 0
+                        AND status IN ('completed', 'partially_refunded', 'refunded')
+                    ) THEN $3
+                    ELSE last_refill_date
+                  END,
+                  updated_at = $4
+              WHERE id = $1 AND branch_id = $5
+                AND status = 'active'
+                AND (
+                  refills_remaining > 0
+                  OR NOT EXISTS (
+                    SELECT 1 FROM sales
+                    WHERE prescription_id = $1
+                      AND id <> $2
+                      AND COALESCE(prescription_dispense_reversed, 0) = 0
+                      AND status IN ('completed', 'partially_refunded', 'refunded')
+                  )
+                )`,
+        values: [sale.prescription_id, sale.id, now.slice(0, 10), now, sale.branch_id],
         expectedRows: 1,
-        errorMessage:
-          "Prescription is missing, inactive, out of refills, or belongs to another branch; no part of the sale was recorded.",
+        errorMessage: PRESCRIPTION_SALE_GUARD_ERROR,
       });
 
       // Marker for the server's echo of this very dispense, in the SAME
