@@ -7,6 +7,7 @@ import { syncEngine } from "@/lib/syncEngine";
 import { AppShell } from "@/components/layout/AppShell";
 import { UpdateManager } from "@/components/layout/UpdateManager";
 import { getHomePath } from "@/lib/routes";
+import { canUser } from "@/hooks/usePermissions";
 
 import OnboardingPage from "@/pages/OnboardingPage";
 import LoginPage from "@/pages/LoginPage";
@@ -92,6 +93,19 @@ function RequireManager({ children }: { children: React.ReactNode }) {
     return <Navigate to="/login" replace />;
   }
   return <>{children}</>;
+}
+
+function RequirePermission({
+  permission,
+  children,
+}: {
+  permission: string;
+  children: React.ReactNode;
+}) {
+  const { user } = useAuthStore();
+  if (!user) return <Navigate to="/login" replace />;
+  if (canUser(user, permission)) return <>{children}</>;
+  return <Navigate to={getHomePath(user)} replace />;
 }
 
 /**
@@ -345,7 +359,14 @@ function AppRoutes() {
               </RequireAdmin>
             }
           />
-          <Route path="/reports" element={<ReportsPage />} />
+          <Route
+            path="/reports"
+            element={
+              <RequirePermission permission="view_reports">
+                <ReportsPage />
+              </RequirePermission>
+            }
+          />
           <Route
             path="/admin"
             element={
