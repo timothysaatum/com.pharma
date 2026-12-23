@@ -982,6 +982,7 @@ export interface Sale extends TimestampFields, SyncFields {
     organization_id: string;
     branch_id: string;
     sale_number: string;
+    client_sale_number?: string | null;
     customer_id: string | null;
     customer_name: string | null;
     customer_full_name?: string | null;

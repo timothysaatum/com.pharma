@@ -33,7 +33,7 @@ import { isBackendKnownUnreachable, parseApiError, isOfflineError } from "@/api/
 import { toast } from "sonner";
 import { localRead } from "@/lib/localRead";
 import { cacheSales } from "@/lib/localDb";
-import { appEvents } from "@/lib/events";
+import { appEvents, useAppEvent } from "@/lib/events";
 import type { Sale, SaleWithDetails } from "@/types";
 import type { ReceiptData } from "@/api/sales";
 import { useDebounce } from "@/hooks/useDebounce";
@@ -1024,11 +1024,16 @@ export default function SalesHistoryPage() {
         return () => abortRef.current?.abort();
     }, [fetchSales]);
 
+    useAppEvent("sales:changed", () => {
+        void fetchSales(page);
+    });
+
     // Client-side search filter (sale number / customer name)
     const filtered = debouncedSearch
         ? sales.filter(
             (s) =>
                 s.sale_number.toLowerCase().includes(debouncedSearch.toLowerCase()) ||
+                (s.client_sale_number ?? "").toLowerCase().includes(debouncedSearch.toLowerCase()) ||
                 ((s.customer_full_name || s.customer_name) ?? "").toLowerCase().includes(debouncedSearch.toLowerCase()),
         )
         : sales;

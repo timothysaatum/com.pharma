@@ -186,7 +186,7 @@ async function initDb(): Promise<Database> {
 
 /** Highest schema version this build knows how to migrate to. Bump this
  * alongside adding a new migrate_vN. */
-const MAX_KNOWN_SCHEMA_VERSION = 40;
+const MAX_KNOWN_SCHEMA_VERSION = 41;
 
 /**
  * One-time repair for devices whose local DB was left in the specific
@@ -323,6 +323,7 @@ export async function runMigrations(db: Database): Promise<void> {
         if (user_version < 38) await migrate_v38(db);
         if (user_version < 39) await migrate_v39(db);
         if (user_version < 40) await migrate_v40(db);
+        if (user_version < 41) await migrate_v41(db);
         await ensureAuditLogSchema(db);
         await ensurePrescriptionSchema(db);
     } catch (e) {
@@ -2123,7 +2124,8 @@ export async function cacheSales(items: Sale[]): Promise<void> {
     const incomingItems = JSON.stringify(item.items ?? []);
     return {
       sql: `INSERT INTO sales
-        (id, organization_id, branch_id, sale_number, customer_id, customer_name,
+        (id, organization_id, branch_id, sale_number, client_sale_number,
+         customer_id, customer_name,
          subtotal, discount_amount, tax_amount, total_amount, price_contract_id,
          contract_name, contract_discount_percentage, payment_method, payment_status,
          amount_paid, change_amount, payment_reference, prescription_id,
@@ -2134,11 +2136,12 @@ export async function cacheSales(items: Sale[]): Promise<void> {
          stock_effect_state, sync_status, sync_version, synced_at, updated_at, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
                $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
-               $28, $29, $30, $31, $32, $33, $34, $35, 'pending', $36, $37, $38, $39, $40)
+               $28, $29, $30, $31, $32, $33, $34, $35, $36, 'pending', $37, $38, $39, $40, $41)
        ON CONFLICT(id) DO UPDATE SET
          organization_id = excluded.organization_id,
          branch_id = excluded.branch_id,
          sale_number = excluded.sale_number,
+         client_sale_number = COALESCE(sales.client_sale_number, excluded.client_sale_number),
          customer_id = excluded.customer_id,
          customer_name = excluded.customer_name,
          subtotal = excluded.subtotal,
@@ -2179,6 +2182,7 @@ export async function cacheSales(items: Sale[]): Promise<void> {
         item.organization_id,
         item.branch_id,
         item.sale_number,
+        item.client_sale_number ?? null,
         item.customer_id ?? null,
         item.customer_name ?? null,
         item.subtotal,
@@ -3147,6 +3151,37 @@ export async function migrate_v40(db: Database): Promise<void> {
       }
     }
     await db.execute("PRAGMA user_version = 40");
+    await db.execute("COMMIT");
+  } catch (error) {
+    await db.execute("ROLLBACK");
+    throw error;
+  }
+}
+
+/**
+ * Retain the device-generated sale number after the server assigns the
+ * authoritative branch/date sequence. Existing offline rows have their
+ * OFFLINE- value copied before any server number is adopted.
+ */
+export async function migrate_v41(db: Database): Promise<void> {
+  await db.execute("BEGIN IMMEDIATE");
+  try {
+    for (const table of ["sales", "sales_crr"]) {
+      const columns = await db.select<{ name: string }[]>(`PRAGMA table_info(${table})`);
+      if (columns.length === 0) continue;
+      if (!columns.some((column) => column.name === "client_sale_number")) {
+        await db.execute(
+          `ALTER TABLE ${table} ADD COLUMN client_sale_number TEXT`,
+        );
+      }
+      await db.execute(
+        `UPDATE ${table}
+            SET client_sale_number = sale_number
+          WHERE sale_number LIKE 'OFFLINE-%'
+            AND client_sale_number IS NULL`,
+      );
+    }
+    await db.execute("PRAGMA user_version = 41");
     await db.execute("COMMIT");
   } catch (error) {
     await db.execute("ROLLBACK");

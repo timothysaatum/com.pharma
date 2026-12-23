@@ -55,6 +55,15 @@ class Sale(Base, TimestampMixin, SyncTrackingMixin):
         nullable=False,
         comment="Human-readable sale number like BR001-20260112-0001"
     )
+
+    client_sale_number: Mapped[Optional[str]] = mapped_column(
+        String(50),
+        nullable=True,
+        comment=(
+            "Device-generated provisional sale number (OFFLINE-...), retained "
+            "when the server assigns the authoritative sale_number"
+        ),
+    )
     
     # Customer information
     customer_id: Mapped[Optional[uuid.UUID]] = mapped_column(

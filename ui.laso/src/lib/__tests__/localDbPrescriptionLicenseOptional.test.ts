@@ -63,7 +63,7 @@ describe("MIGRATION v36", () => {
         // Bumped by migration v38 (price-contract availability). This asserts
         // the chain reached its head, not that it stopped at a particular
         // number; update this when the schema head moves.
-        expect(await userVersion()).toBe(39);
+        expect(await userVersion()).toBe(41);
     });
 
     it("leaves prescriber_license nullable", async () => {

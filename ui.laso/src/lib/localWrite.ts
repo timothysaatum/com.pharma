@@ -49,6 +49,7 @@ export const SALE_COLUMNS = new Set([
     "organization_id",
     "branch_id",
     "sale_number",
+    "client_sale_number",
     "customer_id",
     "customer_name",
     "subtotal",
@@ -174,8 +175,12 @@ export function buildLocalSalePayload(
         const num = typeof val === "number" ? val : Number(val);
         return Number.isFinite(num) ? num : fallback;
     };
+    const saleNumber = String(saleData.sale_number ?? "");
     const rawPayload = {
         ...saleData,
+        client_sale_number:
+            (saleData as Record<string, unknown>).client_sale_number
+            ?? (saleNumber.startsWith("OFFLINE-") ? saleNumber : null),
         discount_amount: sanitizeNumber(
             (saleData as Record<string, unknown>).discount_amount
             ?? (saleData as Record<string, unknown>).total_discount_amount
@@ -353,11 +358,15 @@ export async function buildSaleCreatedEnvelope(
     dependencies: string[] = [],
 ): Promise<OutboxEvent> {
     const eventId = generateUlid();
+    const saleNumber = String(sale.sale_number ?? "");
 
     const payload: Record<string, unknown> = {
         organization_id: sale.organization_id,
         branch_id: sale.branch_id,
         sale_number: sale.sale_number,
+        client_sale_number:
+            sale.client_sale_number
+            ?? (saleNumber.startsWith("OFFLINE-") ? saleNumber : null),
         customer_id: sale.customer_id ?? null,
         customer_name: sale.customer_name ?? null,
         cashier_id: sale.cashier_id,

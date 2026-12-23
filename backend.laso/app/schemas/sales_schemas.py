@@ -390,6 +390,13 @@ class SaleResponse(SaleBase, TimestampSchema, SyncSchema):
     organization_id: uuid.UUID
     branch_id: uuid.UUID
     sale_number: str = Field(..., description="Unique sale reference number")
+    client_sale_number: Optional[str] = Field(
+        None,
+        description=(
+            "Original device-generated sale number, retained for offline "
+            "receipt and support lookups after server numbering"
+        ),
+    )
     
     # ============================================
     # FINANCIAL SUMMARY

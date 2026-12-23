@@ -42,7 +42,11 @@ from app.services.sales.utils.loyalty import (
 from app.services.sync.eventlog.loyalty_event_id import (
     customer_loyalty_changed_event_id,
 )
-from app.services.sync.eventlog.stock_emitter import StockEventEmitter
+from app.services.sales.utils.sale_helpers import generate_sale_number
+from app.services.sync.eventlog.stock_emitter import (
+    StockEventEmitter,
+    deterministic_event_id,
+)
 from app.services.sync.eventlog.projector import (
     Projector,
     ProjectorRegistry,
@@ -86,6 +90,15 @@ class SaleProjector(Projector):
             return await _validate_created(event, db)
         if etype == "sale_voided":
             return await _validate_voided(event, db)
+        if etype == "sale_number_assigned":
+            return ProjectorResult(
+                status=ProjectorStatus.REJECTED_PERMANENT,
+                error_code="server_only_event",
+                error_message=(
+                    "sale_number_assigned is emitted by the server and "
+                    "cannot be pushed by a client"
+                ),
+            )
         return ProjectorResult(
             status=ProjectorStatus.REJECTED_PERMANENT,
             error_code="unknown_event_type",
@@ -398,13 +411,69 @@ async def _apply_created(event: EventEnvelope, db: AsyncSession) -> None:
     sale_id = str(event.aggregate_id)
     org_id = str(event.org_id)
     branch_id = str(payload["branch_id"])
+
+    # Replay/duplicate delivery gate. Check before number allocation so a
+    # repeated event never reads or consumes a new sequence value. The INSERT
+    # below keeps ON CONFLICT (id) DO NOTHING for the concurrent case.
+    existing = (
+        await db.execute(
+            text(
+                "SELECT sale_number, client_sale_number FROM sales "
+                "WHERE id = :sale_id"
+            ),
+            {"sale_id": sale_id},
+        )
+    ).first()
+    if existing is not None:
+        return
+
+    raw_sale_number = str(payload["sale_number"])
+    client_sale_number: Optional[str] = (
+        str(payload["client_sale_number"])
+        if payload.get("client_sale_number")
+        else None
+    )
+    sale_number = raw_sale_number
+    if raw_sale_number.startswith("OFFLINE-"):
+        # The device number is provisional. Assign the authoritative
+        # {branch_code}-{YYYYMMDD}-{seq} number from the branch's sale day and
+        # retain the offline value for receipts/support lookups. Replays are
+        # handled by the existing-row gate above, so allocation is idempotent.
+        branch_row = (
+            await db.execute(
+                text("SELECT code FROM branches WHERE id = :branch_id"),
+                {"branch_id": branch_id},
+            )
+        ).first()
+        if branch_row is None or not branch_row[0]:
+            raise RuntimeError(
+                f"sale_created branch {branch_id} has no code for sale numbering"
+            )
+        authored_day = (
+            event.authored_at.date()
+            if getattr(event, "authored_at", None) is not None
+            else now.date()
+        )
+        sale_number = await generate_sale_number(
+            db, str(branch_row[0]), sale_date=authored_day
+        )
+        if client_sale_number is None:
+            client_sale_number = raw_sale_number
+
+    # Downstream side effects (loyalty, prescription refill) announce the
+    # authoritative number, not the provisional one the client generated.
+    effective_payload = dict(payload)
+    effective_payload["sale_number"] = sale_number
+    if client_sale_number is not None:
+        effective_payload["client_sale_number"] = client_sale_number
+
     contract = await _resolved_sale_contract(event, db)
 
     # ── 1. INSERT sale header (idempotent) ───────────────────────────────────
     result = await db.execute(
         text("""
             INSERT INTO sales (
-                id, organization_id, branch_id, sale_number,
+                id, organization_id, branch_id, sale_number, client_sale_number,
                 customer_id, customer_name,
                 subtotal, discount_amount, tax_amount, total_amount,
                 price_contract_id, contract_name,
@@ -425,7 +494,7 @@ async def _apply_created(event: EventEnvelope, db: AsyncSession) -> None:
                 created_at, updated_at
             ) VALUES (
                 :id, :org_id,
-                :branch_id, :sale_number,
+                :branch_id, :sale_number, :client_sale_number,
                 :customer_id, :customer_name,
                 :subtotal, :discount_amount, :tax_amount, :total_amount,
                 :price_contract_id, :contract_name,
@@ -452,7 +521,8 @@ async def _apply_created(event: EventEnvelope, db: AsyncSession) -> None:
             "id": sale_id,
             "org_id": org_id,
             "branch_id": branch_id,
-            "sale_number": payload["sale_number"],
+            "sale_number": sale_number,
+            "client_sale_number": client_sale_number,
             "customer_id": _uuid_str_or_none(payload.get("customer_id")),
             "customer_name": payload.get("customer_name"),
             "subtotal": _decimal_str(payload.get("subtotal", 0)),
@@ -502,9 +572,8 @@ async def _apply_created(event: EventEnvelope, db: AsyncSession) -> None:
         return
 
     # ── 2. Process items: insert line items, allocations, deduct stock ────────
-    items: List[Dict[str, Any]] = payload.get("items") or []
-    sale_number = payload["sale_number"]
-    cashier_id = str(payload["cashier_id"])
+    items: List[Dict[str, Any]] = effective_payload.get("items") or []
+    cashier_id = str(effective_payload["cashier_id"])
 
     sync_version = int(payload.get("sync_protocol_version", 1))
     use_server_fefo = sync_version >= 2
@@ -537,7 +606,7 @@ async def _apply_created(event: EventEnvelope, db: AsyncSession) -> None:
         sale_id=sale_id,
         org_id=org_id,
         branch_id=branch_id,
-        payload=payload,
+        payload=effective_payload,
     )
 
     # ── 4. Award loyalty for the offline sale ───────────────────────────────
@@ -550,8 +619,32 @@ async def _apply_created(event: EventEnvelope, db: AsyncSession) -> None:
         sale_id=sale_id,
         org_id=org_id,
         branch_id=branch_id,
-        payload=payload,
+        payload=effective_payload,
     )
+
+    # ── 5. Announce authoritative numbering for an offline sale ─────────────
+    if raw_sale_number.startswith("OFFLINE-"):
+        await StockEventEmitter.emit_in_transaction(
+            db,
+            org_id=uuid.UUID(org_id),
+            event_type="sale_number_assigned",
+            aggregate_type=AggregateType.SALE,
+            aggregate_id=uuid.UUID(sale_id),
+            event_id=deterministic_event_id(
+                "sale_number_assigned", sale_id, sale_number
+            ),
+            payload={
+                "sale_id": sale_id,
+                "organization_id": org_id,
+                "branch_id": branch_id,
+                "sale_number": sale_number,
+                "client_sale_number": client_sale_number,
+                "sale_date": authored_day.isoformat(),
+                "source": "offline_sale_sync",
+            },
+            authored_by=event.authored_by,
+            branch_id=uuid.UUID(branch_id) if branch_id else None,
+        )
 
 
 async def _apply_offline_loyalty(

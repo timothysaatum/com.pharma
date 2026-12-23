@@ -169,7 +169,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  resetTables(["sales", "branch_inventory", "drug_batches", "applied_events"]);
+  resetTables(["sales", "branch_inventory", "drug_batches", "applied_events", "offline_sales"]);
 });
 
 describe("sale_created stock projection state machine", () => {
@@ -313,5 +313,127 @@ describe("sale_created stock projection state machine", () => {
       inventory: { quantity: 98, sellable_quantity: 98 },
       batch: 98,
     });
+  });
+});
+
+
+describe("offline sale number adoption", () => {
+  const OFFLINE_NUMBER = "OFFLINE-2e49434e-mxw9k2e4-f6e3ba99";
+  const SERVER_NUMBER = "BR001-20261220-0005";
+
+  function readNumberRow() {
+    return rawDb()
+      .prepare(
+        `SELECT sale_number, client_sale_number, stock_effect_state
+           FROM sales WHERE id = ?`,
+      )
+      .get(SALE) as {
+        sale_number: string;
+        client_sale_number: string | null;
+        stock_effect_state: string;
+      } | undefined;
+  }
+
+  function saleCount(): number {
+    return (rawDb()
+      .prepare("SELECT COUNT(*) AS n FROM sales")
+      .get() as { n: number }).n;
+  }
+
+  function assignedEvent(): EventEnvelope {
+    return {
+      event_id: "assignment-1",
+      aggregate_id: SALE,
+      aggregate_type: "sale",
+      event_type: "sale_number_assigned",
+      schema_version: 1,
+      payload: {
+        sale_id: SALE,
+        organization_id: ORG,
+        branch_id: TEST_BRANCH,
+        sale_number: SERVER_NUMBER,
+        client_sale_number: OFFLINE_NUMBER,
+        sale_date: "2026-12-20",
+      },
+      dependencies: [],
+      authored_at: NOW,
+      authored_by: USER,
+      branch_id: TEST_BRANCH,
+      org_id: ORG,
+      hash_self: "b".repeat(64),
+      hash_prev: null,
+      seq: 2,
+    } as EventEnvelope;
+  }
+
+  it("adopts the server number from a sale_number_assigned event and keeps the offline value", async () => {
+    insertInventory(rawDb(), { quantity: 100, sellable: 100 });
+    insertBatch(rawDb(), { id: BATCH, remaining: 100 });
+    const offline = offlineSale();
+    offline.sale_number = OFFLINE_NUMBER;
+
+    const result = await offlineSalesManager.recordSaleTransaction(
+      offline,
+      [ITEM as unknown as SaleItem],
+      [{ drug_id: GEBEDOL, delta: -2 }],
+      `sale:${SALE}`,
+    );
+    expect(result).toEqual({ success: true, saleId: SALE });
+    expect(readNumberRow()).toMatchObject({
+      sale_number: OFFLINE_NUMBER,
+      client_sale_number: OFFLINE_NUMBER,
+      stock_effect_state: "applied",
+    });
+
+    const assignment = assignedEvent();
+    await applyEventLocally(assignment);
+    await applyEventLocally(assignment);
+
+    expect(readNumberRow()).toMatchObject({
+      sale_number: SERVER_NUMBER,
+      client_sale_number: OFFLINE_NUMBER,
+      stock_effect_state: "applied",
+    });
+    expect(saleCount()).toBe(1);
+    expect(stock()).toEqual({
+      inventory: { quantity: 98, sellable_quantity: 98 },
+      batch: 98,
+    });
+
+    const { localRead } = await import("@/lib/localRead");
+    const found = await localRead.searchSales({
+      branch_id: TEST_BRANCH,
+      search: OFFLINE_NUMBER,
+    });
+    expect(found.items).toHaveLength(1);
+    expect(found.items[0].sale_number).toBe(SERVER_NUMBER);
+    expect(found.items[0].client_sale_number).toBe(OFFLINE_NUMBER);
+  });
+
+  it("adopts an authoritative number from a sale_created event without duplicating the row", async () => {
+    rawDb()
+      .prepare(
+        `INSERT INTO sales
+           (id, organization_id, branch_id, sale_number, client_sale_number,
+            subtotal, total_amount, cashier_id, items_json, items_count,
+            stock_effect_state, updated_at, created_at)
+         VALUES (?,?,?,?,?,10,10,?,'[]',0,'applied',?,?)`,
+      )
+      .run(SALE, ORG, TEST_BRANCH, OFFLINE_NUMBER, null, USER, NOW, NOW);
+
+    const serverEvent = event([]);
+    serverEvent.payload = {
+      ...serverEvent.payload,
+      sale_number: SERVER_NUMBER,
+      client_sale_number: null,
+    };
+    await applyEventLocally(serverEvent);
+
+    expect(readNumberRow()).toMatchObject({
+      sale_number: SERVER_NUMBER,
+      client_sale_number: OFFLINE_NUMBER,
+      stock_effect_state: "applied",
+    });
+    expect(saleCount()).toBe(1);
   });
 });

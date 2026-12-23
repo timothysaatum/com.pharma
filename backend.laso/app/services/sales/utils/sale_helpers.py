@@ -13,7 +13,7 @@ create_audit_log          — async AuditLog row writer (flush only, no commit)
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Dict, List, Optional
 import uuid
@@ -72,7 +72,11 @@ def resolve_loyalty_tier(points: int, thresholds: Dict | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def generate_sale_number(db: AsyncSession, branch_code: str) -> str:
+async def generate_sale_number(
+    db: AsyncSession,
+    branch_code: str,
+    sale_date: Optional[date] = None,
+) -> str:
     """
     Generate a unique, human-readable sale number for a new sale.
 
@@ -86,13 +90,15 @@ async def generate_sale_number(db: AsyncSession, branch_code: str) -> str:
     Args:
         db:          Async SQLAlchemy session.
         branch_code: Unique branch code (e.g. 'BR001').
+        sale_date:   Day the sale occurred. Defaults to the server's current
+                     date; offline-synced sales pass their authored date so a
+                     sale rung up yesterday does not consume today's sequence.
 
     Returns:
         Formatted sale number string.
     """
-    from datetime import date
-
-    today_str = date.today().strftime("%Y%m%d")
+    day = sale_date or date.today()
+    today_str = day.strftime("%Y%m%d")
     prefix    = f"{branch_code}-{today_str}"
 
     result = await db.execute(

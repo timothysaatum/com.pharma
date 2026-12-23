@@ -137,6 +137,10 @@ function toSale(row: Record<string, unknown>): Sale {
     organization_id: String(row.organization_id),
     branch_id: String(row.branch_id),
     sale_number: String(row.sale_number),
+    client_sale_number:
+        row.client_sale_number === null || row.client_sale_number === undefined
+            ? null
+            : String(row.client_sale_number),
     customer_id: row.customer_id === null ? null : String(row.customer_id),
     customer_name: row.customer_name === null ? null : String(row.customer_name),
     customer_full_name: row.customer_full_name === null || row.customer_full_name === undefined
@@ -724,6 +728,7 @@ export const localRead = {
       values.push(sqlLike(params.search));
       qualifiers.push(`(
         LOWER(sales.sale_number) LIKE $${values.length} OR
+        LOWER(COALESCE(sales.client_sale_number, '')) LIKE $${values.length} OR
         LOWER(sales.customer_name) LIKE $${values.length}
       )`);
     }

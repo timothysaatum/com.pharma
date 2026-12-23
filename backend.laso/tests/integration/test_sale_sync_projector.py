@@ -355,6 +355,238 @@ async def _insert_contract(
 
 class TestSaleSyncProjector:
 
+    async def test_repair_assigns_existing_offline_sale_and_announces_it(
+        self, db: AsyncSession, sale_test_data, event_sync_tables
+    ):
+        from app.services.sync.eventlog.offline_sale_number_repair import (
+            repair_offline_sale_numbers,
+        )
+
+        org, branch, user, drug, batch_id, batch_number, expiry_date = sale_test_data
+        authored_at = datetime(2026, 12, 20, 16, 0, 0, tzinfo=timezone.utc)
+
+        seed = _make_sale_created_envelope(
+            org_id=org.id,
+            branch_id=branch.id,
+            authored_by=user.id,
+            drug_id=drug.id,
+            batch_id=batch_id,
+            batch_number=batch_number,
+            expiry_date=expiry_date,
+            sale_number="TB001-20261220-0004",
+            quantity=1,
+            authored_at=authored_at,
+        )
+        legacy_id = uuid.uuid4()
+        legacy = _make_sale_created_envelope(
+            org_id=org.id,
+            branch_id=branch.id,
+            authored_by=user.id,
+            drug_id=drug.id,
+            batch_id=batch_id,
+            batch_number=batch_number,
+            expiry_date=expiry_date,
+            sale_id=legacy_id,
+            sale_number="LEGACY-TEMP",
+            quantity=1,
+            authored_at=authored_at + timedelta(minutes=1),
+            hash_prev=seed.hash_self,
+        )
+        results = await EventRouter.process_batch(db, org.id, [seed, legacy])
+        await db.commit()
+        assert [result.status for result in results] == [
+            EventStatus.ACCEPTED,
+            EventStatus.ACCEPTED,
+        ]
+
+        legacy_number = f"OFFLINE-{branch.id.hex[:8]}-legacy-{str(legacy_id)[:8]}"
+        await db.execute(
+            text(
+                "UPDATE sales SET sale_number = :old, client_sale_number = NULL "
+                "WHERE id = :id"
+            ),
+            {"old": legacy_number, "id": str(legacy_id)},
+        )
+        await db.commit()
+
+        plan, dry_counts = await repair_offline_sale_numbers(
+            db, organization_id=str(org.id), dry_run=True
+        )
+        await db.commit()
+        assert dry_counts == {"updated": 0, "events": 0, "skipped": 0}
+        assert len(plan) == 1
+        assert plan[0].old_sale_number == legacy_number
+        assert plan[0].new_sale_number == "TB001-20261220-0005"
+        assert plan[0].client_sale_number == legacy_number
+
+        _, counts = await repair_offline_sale_numbers(
+            db, organization_id=str(org.id), dry_run=False
+        )
+        await db.commit()
+        assert counts == {"updated": 1, "events": 1, "skipped": 0}
+
+        row = (
+            await db.execute(
+                text(
+                    "SELECT sale_number, client_sale_number FROM sales "
+                    "WHERE id = :id"
+                ),
+                {"id": str(legacy_id)},
+            )
+        ).fetchone()
+        assert row is not None
+        assert row.sale_number == "TB001-20261220-0005"
+        assert row.client_sale_number == legacy_number
+
+        assignment = (
+            await db.execute(
+                text(
+                    "SELECT event_type, payload->>'sale_number', "
+                    "payload->>'client_sale_number' "
+                    "FROM event_log WHERE aggregate_id = :id "
+                    "ORDER BY seq DESC LIMIT 1"
+                ),
+                {"id": str(legacy_id)},
+            )
+        ).fetchone()
+        assert assignment is not None
+        assert assignment[0] == "sale_number_assigned"
+        assert assignment[1] == "TB001-20261220-0005"
+        assert assignment[2] == legacy_number
+
+        rerun_plan, rerun_counts = await repair_offline_sale_numbers(
+            db, organization_id=str(org.id), dry_run=False
+        )
+        await db.commit()
+        assert rerun_plan == []
+        assert rerun_counts == {"updated": 0, "events": 0, "skipped": 0}
+
+    async def test_offline_sale_assigns_server_number_and_preserves_client_number(
+        self, db: AsyncSession, sale_test_data, event_sync_tables
+    ):
+        org, branch, user, drug, batch_id, batch_number, expiry_date = sale_test_data
+        authored_at = datetime(2026, 12, 20, 19, 54, 33, tzinfo=timezone.utc)
+
+        seed = _make_sale_created_envelope(
+            org_id=org.id,
+            branch_id=branch.id,
+            authored_by=user.id,
+            drug_id=drug.id,
+            batch_id=batch_id,
+            batch_number=batch_number,
+            expiry_date=expiry_date,
+            sale_number="TB001-20261220-0004",
+            quantity=1,
+            authored_at=authored_at,
+        )
+        offline_id = uuid.uuid4()
+        offline_number = f"OFFLINE-{branch.id.hex[:8]}-mxw9k2e4-{str(offline_id)[:8]}"
+        offline = _make_sale_created_envelope(
+            org_id=org.id,
+            branch_id=branch.id,
+            authored_by=user.id,
+            drug_id=drug.id,
+            batch_id=batch_id,
+            batch_number=batch_number,
+            expiry_date=expiry_date,
+            sale_id=offline_id,
+            sale_number=offline_number,
+            quantity=1,
+            authored_at=authored_at,
+            hash_prev=seed.hash_self,
+        )
+
+        results = await EventRouter.process_batch(db, org.id, [seed, offline])
+        await db.commit()
+
+        assert [result.status for result in results] == [
+            EventStatus.ACCEPTED,
+            EventStatus.ACCEPTED,
+        ], results
+
+        row = (
+            await db.execute(
+                text(
+                    "SELECT sale_number, client_sale_number FROM sales "
+                    "WHERE id = :id"
+                ),
+                {"id": str(offline_id)},
+            )
+        ).fetchone()
+        assert row is not None
+        assert row.sale_number == "TB001-20261220-0005"
+        assert row.client_sale_number == offline_number
+
+        events = (
+            await db.execute(
+                text(
+                    "SELECT event_type, payload->>'sale_number', "
+                    "payload->>'client_sale_number' "
+                    "FROM event_log WHERE aggregate_id = :id ORDER BY seq"
+                ),
+                {"id": str(offline_id)},
+            )
+        ).fetchall()
+        assert [event[0] for event in events] == [
+            "sale_created",
+            "sale_number_assigned",
+        ]
+        assert events[1][1] == "TB001-20261220-0005"
+        assert events[1][2] == offline_number
+
+        # Replaying the accepted envelope must not allocate another number or
+        # append another assignment event.
+        replay_results = await EventRouter.process_batch(db, org.id, [offline])
+        await db.commit()
+        assert [result.status for result in replay_results] == [EventStatus.ACCEPTED]
+        replay_events_count = (
+            await db.execute(
+                text(
+                    "SELECT COUNT(*) FROM event_log WHERE aggregate_id = :id"
+                ),
+                {"id": str(offline_id)},
+            )
+        ).scalar_one()
+        assert replay_events_count == 2
+        assert (
+            await db.execute(
+                text("SELECT COUNT(*) FROM sales WHERE id = :id"),
+                {"id": str(offline_id)},
+            )
+        ).scalar_one() == 1
+
+        tail_hash = (
+            await db.execute(
+                text("SELECT hash_self FROM event_log ORDER BY seq DESC LIMIT 1")
+            )
+        ).scalar_one()
+        next_offline_id = uuid.uuid4()
+        next_offline = _make_sale_created_envelope(
+            org_id=org.id,
+            branch_id=branch.id,
+            authored_by=user.id,
+            drug_id=drug.id,
+            batch_id=batch_id,
+            batch_number=batch_number,
+            expiry_date=expiry_date,
+            sale_id=next_offline_id,
+            sale_number=f"OFFLINE-{branch.id.hex[:8]}-mxw9k2e5-{str(next_offline_id)[:8]}",
+            quantity=1,
+            authored_at=authored_at,
+            hash_prev=tail_hash,
+        )
+        next_results = await EventRouter.process_batch(db, org.id, [next_offline])
+        await db.commit()
+        assert [result.status for result in next_results] == [EventStatus.ACCEPTED]
+        next_row = (
+            await db.execute(
+                text("SELECT sale_number FROM sales WHERE id = :id"),
+                {"id": str(next_offline_id)},
+            )
+        ).fetchone()
+        assert next_row is not None
+        assert next_row.sale_number == "TB001-20261220-0006"
+
     async def test_sale_created_projects_and_deducts_stock(
         self, db: AsyncSession, sale_test_data, event_sync_tables
     ):

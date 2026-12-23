@@ -68,6 +68,9 @@ export async function applyEventLocally(envelope: EventEnvelope): Promise<void> 
     case "sale_created":
       await _saleCreated(db, envelope);
       break;
+    case "sale_number_assigned":
+      await _saleNumberAssigned(db, envelope);
+      break;
     case "sale_voided":
       await _saleVoided(db, envelope);
       break;
@@ -405,6 +408,61 @@ async function _customerDeleted(db: Db, e: EventEnvelope): Promise<void> {
 
 // ── Sale projectors ────────────────────────────────────────────────────────
 
+function isProvisionalSaleNumber(value: unknown): value is string {
+  return typeof value === "string" && value.startsWith("OFFLINE-");
+}
+
+interface SaleNumberUpdate {
+  sale_number?: string;
+  client_sale_number?: string | null;
+}
+
+/**
+ * Decide how an existing local sale should adopt an incoming number without
+ * ever letting a provisional OFFLINE- value overwrite an authoritative one.
+ * The device-generated value is retained in client_sale_number for receipt
+ * and support lookups even after the server assigns the branch sequence.
+ */
+function planSaleNumberUpdate(
+  current: { sale_number: string; client_sale_number?: string | null },
+  incomingSaleNumber: unknown,
+  incomingClientSaleNumber: unknown,
+): SaleNumberUpdate {
+  const currentNumber = current.sale_number == null ? "" : String(current.sale_number);
+  const currentClient =
+    current.client_sale_number == null ? null : String(current.client_sale_number);
+  const incomingNumber =
+    incomingSaleNumber == null ? "" : String(incomingSaleNumber);
+  const incomingClient =
+    incomingClientSaleNumber == null ? null : String(incomingClientSaleNumber);
+
+  if (
+    incomingNumber !== ""
+    && !isProvisionalSaleNumber(incomingNumber)
+    && incomingNumber !== currentNumber
+  ) {
+    const update: SaleNumberUpdate = { sale_number: incomingNumber };
+    const preserved =
+      currentClient
+      ?? incomingClient
+      ?? (isProvisionalSaleNumber(currentNumber) ? currentNumber : null);
+    if (preserved !== currentClient) {
+      update.client_sale_number = preserved;
+    }
+    return update;
+  }
+
+  let clientCandidate = currentClient;
+  if (clientCandidate === null) {
+    if (incomingClient !== null) clientCandidate = incomingClient;
+    else if (isProvisionalSaleNumber(currentNumber)) clientCandidate = currentNumber;
+    else if (isProvisionalSaleNumber(incomingNumber)) clientCandidate = incomingNumber;
+  }
+  return clientCandidate !== null && clientCandidate !== currentClient
+    ? { client_sale_number: clientCandidate }
+    : {};
+}
+
 async function _saleCreated(db: Db, e: EventEnvelope): Promise<void> {
   const p = e.payload as Record<string, unknown>;
   const items = (p.items ?? []) as Array<Record<string, unknown>>;
@@ -412,6 +470,14 @@ async function _saleCreated(db: Db, e: EventEnvelope): Promise<void> {
   const saleId = String(e.aggregate_id);
   const branchId = String(p.branch_id ?? e.branch_id);
   const incomingItems = JSON.stringify(items);
+  const incomingSaleNumber =
+    p.sale_number != null ? String(p.sale_number) : "";
+  const incomingClientSaleNumber =
+    p.client_sale_number != null
+      ? String(p.client_sale_number)
+      : isProvisionalSaleNumber(incomingSaleNumber)
+        ? incomingSaleNumber
+        : null;
 
   const batchChanges = (p.batch_changes ?? []) as Array<Record<string, unknown>>;
   const stockChanges = batchChanges
@@ -421,13 +487,21 @@ async function _saleCreated(db: Db, e: EventEnvelope): Promise<void> {
     }))
     .filter((change) => change.batchId && change.quantity > 0);
 
-  const existing = await db.select<{ id: string; stock_effect_state: string | null }[]>(
-    "SELECT id, stock_effect_state FROM sales WHERE id = $1",
+  const existing = await db.select<{
+    id: string;
+    stock_effect_state: string | null;
+    sale_number: string;
+    client_sale_number: string | null;
+  }[]>(
+    "SELECT id, stock_effect_state, sale_number, client_sale_number FROM sales WHERE id = $1",
     [saleId]
   );
   const currentState = existing.length > 0
     ? existing[0].stock_effect_state ?? "unknown"
     : null;
+  const saleNumberPlan = existing.length > 0
+    ? planSaleNumberUpdate(existing[0], incomingSaleNumber, incomingClientSaleNumber)
+    : {};
 
   // A sale event can reference a batch whose `drug_batch_created` event comes
   // later in the log. The real atlasdb backfill does exactly that: sales at
@@ -511,8 +585,14 @@ async function _saleCreated(db: Db, e: EventEnvelope): Promise<void> {
   if (existing.length > 0) {
     const fields: Array<[string, unknown]> = [
       ...contractFields,
-      ["stock_effect_state", targetState],
     ];
+    if (saleNumberPlan.sale_number !== undefined) {
+      fields.push(["sale_number", saleNumberPlan.sale_number]);
+    }
+    if (saleNumberPlan.client_sale_number !== undefined) {
+      fields.push(["client_sale_number", saleNumberPlan.client_sale_number]);
+    }
+    fields.push(["stock_effect_state", targetState]);
     if (items.length > 0) {
       fields.push(["items_json", incomingItems], ["items_count", items.length]);
     }
@@ -530,7 +610,8 @@ async function _saleCreated(db: Db, e: EventEnvelope): Promise<void> {
   } else {
     statements.push({
       sql: `INSERT INTO sales
-         (id, organization_id, branch_id, sale_number, customer_id, customer_name,
+         (id, organization_id, branch_id, sale_number, client_sale_number,
+          customer_id, customer_name,
           subtotal, discount_amount, tax_amount, total_amount,
           price_contract_id, contract_name, contract_discount_percentage,
           contract_type, contract_resolution,
@@ -543,14 +624,15 @@ async function _saleCreated(db: Db, e: EventEnvelope): Promise<void> {
           items_json, items_count, stock_effect_state,
           sync_status, sync_version, synced_at, updated_at, created_at)
        VALUES
-         ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
-          $20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,
-          $36,$37,$38,'synced',1,NULL,$39,$39)`,
+         ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
+          $21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,
+          'synced',1,NULL,$40,$40)`,
       values: [
         saleId,
         String(p.organization_id ?? e.org_id),
         branchId,
-        p.sale_number != null ? String(p.sale_number) : "",
+        incomingSaleNumber,
+        incomingClientSaleNumber,
         p.customer_id != null ? String(p.customer_id) : null,
         p.customer_name != null ? String(p.customer_name) : null,
         Number(p.subtotal ?? 0),
@@ -629,6 +711,53 @@ async function _saleCreated(db: Db, e: EventEnvelope): Promise<void> {
   }
 
   await executeStatements(db, statements);
+
+  if (
+    saleNumberPlan.sale_number !== undefined
+    || saleNumberPlan.client_sale_number !== undefined
+  ) {
+    appEvents.emit("sales:changed");
+  }
+}
+
+async function _saleNumberAssigned(db: Db, e: EventEnvelope): Promise<void> {
+  const p = e.payload as Record<string, unknown>;
+  const saleId = p.sale_id != null ? String(p.sale_id) : String(e.aggregate_id);
+  const incomingNumber = p.sale_number != null ? String(p.sale_number) : "";
+  if (!saleId || !incomingNumber) return;
+
+  const rows = await db.select<{
+    sale_number: string;
+    client_sale_number: string | null;
+  }[]>(
+    "SELECT sale_number, client_sale_number FROM sales WHERE id = $1",
+    [saleId]
+  );
+  if (rows.length === 0) return;
+
+  const plan = planSaleNumberUpdate(
+    rows[0],
+    incomingNumber,
+    p.client_sale_number,
+  );
+  const fields: Array<[string, unknown]> = [];
+  if (plan.sale_number !== undefined) {
+    fields.push(["sale_number", plan.sale_number]);
+  }
+  if (plan.client_sale_number !== undefined) {
+    fields.push(["client_sale_number", plan.client_sale_number]);
+  }
+  if (fields.length === 0) return;
+
+  const now = e.authored_at ?? new Date().toISOString();
+  const setClauses = fields
+    .map(([name], index) => `${name} = $${index + 1}`)
+    .join(", ");
+  await db.execute(
+    `UPDATE sales SET ${setClauses}, updated_at = $${fields.length + 1} WHERE id = $${fields.length + 2}`,
+    [...fields.map(([, value]) => value), now, saleId]
+  );
+  appEvents.emit("sales:changed");
 }
 
 async function _saleVoided(db: Db, e: EventEnvelope): Promise<void> {

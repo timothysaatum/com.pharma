@@ -184,6 +184,7 @@ async def list_sales(
         filters.append(
             or_(
                 Sale.sale_number.ilike(term),
+                Sale.client_sale_number.ilike(term),
                 Sale.customer_name.ilike(term),
                 text("""
                     EXISTS (
