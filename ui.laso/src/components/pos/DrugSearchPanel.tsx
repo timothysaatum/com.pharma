@@ -339,7 +339,7 @@ export function DrugSearchPanel({ onAdd, disabledDrugIds }: DrugSearchPanelProps
     }, [stockQuantities]);
 
     return (
-        <div className="flex flex-col h-full">
+        <div className="flex flex-col flex-1 min-h-0">
             {/* Search input */}
             <div className="p-4 border-b border-slate-100">
                 <div className="relative">
@@ -381,7 +381,7 @@ export function DrugSearchPanel({ onAdd, disabledDrugIds }: DrugSearchPanelProps
             </div>
 
             {/* Drug list */}
-            <div className="flex-1 overflow-y-auto">
+            <div className="flex-1 overflow-y-auto min-h-0">
                 {isLoading ? (
                     <div className="flex items-center justify-center h-32">
                         <div className="w-5 h-5 border-2 border-brand-500 border-t-transparent rounded-full animate-spin" />

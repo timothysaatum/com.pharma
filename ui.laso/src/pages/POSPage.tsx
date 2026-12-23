@@ -699,7 +699,7 @@ export default function POSPage() {
     const fmtGHS = (n: number) => `₵${n.toFixed(2)}`;
 
     return (
-        <div className="flex flex-col h-full bg-surface">
+        <div className="flex flex-col flex-1 min-h-0 overflow-hidden bg-surface">
             {/* Header */}
             <div className="px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between flex-shrink-0">
                 <div>

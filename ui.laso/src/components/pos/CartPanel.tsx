@@ -570,10 +570,16 @@ export function CartPanel({
     const isEmpty = items.length === 0;
 
     return (
-        <div className="flex flex-col h-full bg-white">
+        <div
+            data-testid="cart-panel"
+            className="flex flex-col flex-1 min-h-0 h-full bg-white"
+        >
 
             {/* ═══ STICKY HEADER ═══ */}
-            <div className="flex-shrink-0 flex items-center justify-between px-5 py-3.5 border-b border-slate-100 bg-white">
+            <div
+                data-testid="cart-header"
+                className="flex-shrink-0 flex items-center justify-between px-5 py-3.5 border-b border-slate-100 bg-white"
+            >
                 <div className="flex items-center gap-2.5">
                     <div className={`p-1.5 rounded-lg ${isEmpty ? "bg-slate-100" : "bg-brand-50"}`}>
                         <ShoppingCart className={`w-4 h-4 ${isEmpty ? "text-slate-400" : "text-brand-600"}`} />
@@ -598,7 +604,10 @@ export function CartPanel({
             </div>
 
             {/* ═══ SINGLE SCROLL ZONE ═══ */}
-            <div className="flex-1 overflow-y-auto min-h-0">
+            <div
+                data-testid="cart-scroll-region"
+                className="flex-1 overflow-y-auto min-h-0"
+            >
 
                 {/* ── Empty state ── */}
                 {isEmpty ? (
@@ -1160,7 +1169,10 @@ export function CartPanel({
 
             {/* ═══ STICKY FOOTER ═══ */}
             {!isEmpty && (
-                <div className="flex-shrink-0 border-t border-slate-200 bg-white px-5 pt-3.5 pb-5">
+                <div
+                    data-testid="cart-footer"
+                    className="flex-shrink-0 border-t border-slate-200 bg-white px-5 pt-3.5 pb-safe"
+                >
 
                     {/* Totals */}
                     <div className="space-y-1.5 mb-3">
