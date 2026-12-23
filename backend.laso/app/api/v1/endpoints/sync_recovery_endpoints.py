@@ -18,9 +18,11 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.deps import get_db, get_current_user, require_permission
+from app.core.deps import get_branch_scope, get_db, get_current_user, require_permission
 from app.models.user.user_model import User
 from app.services.sync.sync_integrity import (
+    AUTO_FIXABLE_ISSUE_TYPES,
+    KNOWN_ISSUE_TYPES,
     SyncIntegrityService,
     SyncIntegrityIssue,
 )
@@ -48,10 +50,12 @@ async def get_sync_health(
     - Recent sync activity
     """
     
+    branch_id, branch_ids = get_branch_scope(current_user, branch_id)
     summary = await SyncIntegrityService.get_sync_status_summary(
         db,
         current_user.organization_id,
         branch_id=branch_id,
+        branch_ids=branch_ids,
     )
     
     return {
@@ -82,10 +86,12 @@ async def check_integrity(
     - Record IDs for further investigation
     """
     
+    branch_id, branch_ids = get_branch_scope(current_user, branch_id)
     issues = await SyncIntegrityService.check_sale_integrity(
         db,
         current_user.organization_id,
         branch_id=branch_id,
+        branch_ids=branch_ids,
         max_issues=max_issues,
     )
     
@@ -108,6 +114,7 @@ async def fix_issue(
     record_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("manage_inventory")),
+    branch_id: Optional[uuid.UUID] = Query(None),
 ):
     """
     Attempt to auto-fix a detected integrity issue.
@@ -128,7 +135,20 @@ async def fix_issue(
     - reason: Explanation if cannot fix
     """
     
-    # Create a synthetic issue object for fixing
+    if issue_type not in KNOWN_ISSUE_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unknown integrity issue type",
+        )
+    if issue_type not in AUTO_FIXABLE_ISSUE_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{issue_type} requires manual intervention",
+        )
+
+    branch_id, branch_ids = get_branch_scope(current_user, branch_id)
+    scoped_branch_ids = branch_ids if branch_ids is not None else ([branch_id] if branch_id else None)
+
     issue = SyncIntegrityIssue(
         issue_type=issue_type,
         record_id=record_id,
@@ -141,21 +161,21 @@ async def fix_issue(
         db,
         current_user.organization_id,
         issue,
+        branch_ids=scoped_branch_ids,
     )
     
-    if fixed:
-        await db.commit()
-        return {
-            "status": "ok",
-            "success": True,
-            "message": f"Successfully fixed {issue_type} for record {record_id}",
-        }
-    else:
-        return {
-            "status": "ok",
-            "success": False,
-            "message": f"Cannot auto-fix {issue_type}; manual intervention required",
-        }
+    if not fixed:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Sale not found in your organization or branch scope",
+        )
+
+    await db.commit()
+    return {
+        "status": "ok",
+        "success": True,
+        "message": f"Successfully fixed {issue_type} for record {record_id}",
+    }
 
 
 @router.post("/bulk-fix")
@@ -185,23 +205,31 @@ async def bulk_fix_issues(
     - details: If dry_run, lists what would be fixed
     """
     
-    # Get all issues
+    requested_types = set(issue_types)
+    invalid_types = requested_types - AUTO_FIXABLE_ISSUE_TYPES
+    if invalid_types:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Unsupported or non-auto-fixable issue types: "
+                + ", ".join(sorted(invalid_types))
+            ),
+        )
+
+    branch_id, branch_ids = get_branch_scope(current_user, branch_id)
+    scoped_branch_ids = branch_ids if branch_ids is not None else ([branch_id] if branch_id else None)
+
     issues = await SyncIntegrityService.check_sale_integrity(
         db,
         current_user.organization_id,
         branch_id=branch_id,
+        branch_ids=branch_ids,
         max_issues=10000,
     )
     
-    # Filter to requested types
     fixable_issues = [
         i for i in issues
-        if i.issue_type in issue_types and i.issue_type in [
-            "missing_customer",
-            "missing_price_contract",
-            "missing_pharmacist",
-            "stale_pending_sale",
-        ]
+        if i.issue_type in requested_types
     ]
     
     fixed_count = 0
@@ -210,7 +238,12 @@ async def bulk_fix_issues(
     
     if not dry_run:
         for issue in fixable_issues:
-            if await SyncIntegrityService.fix_sale_integrity(db, current_user.organization_id, issue):
+            if await SyncIntegrityService.fix_sale_integrity(
+                db,
+                current_user.organization_id,
+                issue,
+                branch_ids=scoped_branch_ids,
+            ):
                 fixed_count += 1
                 fixed_by_type[issue.issue_type] = fixed_by_type.get(issue.issue_type, 0) + 1
         
@@ -259,18 +292,20 @@ async def generate_integrity_report(
     - export_url: URL to download full report as CSV
     """
     
-    # Get health summary
+    branch_id, branch_ids = get_branch_scope(current_user, branch_id)
+
     summary = await SyncIntegrityService.get_sync_status_summary(
         db,
         current_user.organization_id,
         branch_id=branch_id,
+        branch_ids=branch_ids,
     )
     
-    # Get issues
     issues = await SyncIntegrityService.check_sale_integrity(
         db,
         current_user.organization_id,
         branch_id=branch_id,
+        branch_ids=branch_ids,
         max_issues=1000,
     )
     

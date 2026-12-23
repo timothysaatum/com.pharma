@@ -10,7 +10,7 @@ from typing import Dict, List, Optional
 import logging
 import uuid
 
-from app.core.deps import get_current_user, require_any_permission, require_permission
+from app.core.deps import get_branch_scope, get_current_user, require_any_permission, require_permission
 from app.db.dependencies import get_db
 from app.models.pricing.pricing_model import PriceContract
 from app.models.user.user_model import User
@@ -623,6 +623,8 @@ async def get_available_contracts(
     ]
     ```
     """
+    get_branch_scope(current_user, branch_id)
+
     contracts = await PriceContractService.get_available_contracts_for_pos(
         db=db,
         branch_id=branch_id,

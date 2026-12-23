@@ -29,6 +29,27 @@ from app.models.pharmacy.pharmacy_model import Branch
 
 logger = logging.getLogger(__name__)
 
+AUTO_FIXABLE_ISSUE_TYPES = frozenset({
+    "missing_customer",
+    "missing_price_contract",
+    "missing_pharmacist",
+    "stale_pending_sale",
+})
+
+KNOWN_ISSUE_TYPES = AUTO_FIXABLE_ISSUE_TYPES | {
+    "missing_cashier",
+    "missing_branch",
+    "invalid_financial_amounts",
+}
+
+
+def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
 
 class SyncIntegrityIssue:
     """Represents a single data integrity issue."""
@@ -70,6 +91,7 @@ class SyncIntegrityService:
         db: AsyncSession,
         organization_id: uuid.UUID,
         branch_id: Optional[uuid.UUID] = None,
+        branch_ids: Optional[List[uuid.UUID]] = None,
         max_issues: int = 100,
     ) -> List[SyncIntegrityIssue]:
         """
@@ -93,6 +115,8 @@ class SyncIntegrityService:
         conditions = [Sale.organization_id == organization_id]
         if branch_id:
             conditions.append(Sale.branch_id == branch_id)
+        elif branch_ids is not None:
+            conditions.append(Sale.branch_id.in_(branch_ids))
         
         stmt = select(Sale).where(and_(*conditions))
         result = await db.execute(stmt)
@@ -110,7 +134,10 @@ class SyncIntegrityService:
             # Check 1: Missing customer
             if sale.customer_id is not None:
                 customer_exists = await db.execute(
-                    select(Customer.id).where(Customer.id == sale.customer_id)
+                    select(Customer.id).where(
+                        Customer.id == sale.customer_id,
+                        Customer.organization_id == organization_id,
+                    )
                 )
                 if customer_exists.scalar_one_or_none() is None:
                     issues.append(SyncIntegrityIssue(
@@ -132,7 +159,8 @@ class SyncIntegrityService:
             if sale.price_contract_id is not None:
                 contract_exists = await db.execute(
                     select(PriceContract.id).where(
-                        PriceContract.id == sale.price_contract_id
+                        PriceContract.id == sale.price_contract_id,
+                        PriceContract.organization_id == organization_id,
                     )
                 )
                 if contract_exists.scalar_one_or_none() is None:
@@ -154,7 +182,10 @@ class SyncIntegrityService:
             # Check 3: Missing cashier user
             if sale.cashier_id is not None:
                 cashier_exists = await db.execute(
-                    select(User.id).where(User.id == sale.cashier_id)
+                    select(User.id).where(
+                        User.id == sale.cashier_id,
+                        User.organization_id == organization_id,
+                    )
                 )
                 if cashier_exists.scalar_one_or_none() is None:
                     issues.append(SyncIntegrityIssue(
@@ -174,7 +205,10 @@ class SyncIntegrityService:
             # Check 4: Missing pharmacist user
             if sale.pharmacist_id is not None:
                 pharmacist_exists = await db.execute(
-                    select(User.id).where(User.id == sale.pharmacist_id)
+                    select(User.id).where(
+                        User.id == sale.pharmacist_id,
+                        User.organization_id == organization_id,
+                    )
                 )
                 if pharmacist_exists.scalar_one_or_none() is None:
                     issues.append(SyncIntegrityIssue(
@@ -194,7 +228,10 @@ class SyncIntegrityService:
             # Check 5: Missing branch
             if sale.branch_id is not None:
                 branch_exists = await db.execute(
-                    select(Branch.id).where(Branch.id == sale.branch_id)
+                    select(Branch.id).where(
+                        Branch.id == sale.branch_id,
+                        Branch.organization_id == organization_id,
+                    )
                 )
                 if branch_exists.scalar_one_or_none() is None:
                     issues.append(SyncIntegrityIssue(
@@ -212,8 +249,8 @@ class SyncIntegrityService:
                     ))
             
             # Check 6: Sales stuck in pending state
-            if sale.sync_status == "pending":
-                age = datetime.now(timezone.utc) - sale.updated_at
+            if sale.sync_status == "pending" and sale.updated_at is not None:
+                age = datetime.now(timezone.utc) - _as_utc(sale.updated_at)
                 if age > timedelta(hours=24):
                     issues.append(SyncIntegrityIssue(
                         issue_type="stale_pending_sale",
@@ -266,6 +303,7 @@ class SyncIntegrityService:
         db: AsyncSession,
         organization_id: uuid.UUID,
         issue: SyncIntegrityIssue,
+        branch_ids: Optional[List[uuid.UUID]] = None,
     ) -> bool:
         """
         Attempt to fix a detected integrity issue.
@@ -281,10 +319,28 @@ class SyncIntegrityService:
         Returns:
             True if fix was applied, False if issue cannot be auto-fixed
         """
-        sale = await db.get(Sale, issue.record_id)
+        if issue.issue_type not in AUTO_FIXABLE_ISSUE_TYPES:
+            logger.warning(
+                "Cannot auto-fix issue type %s for record %s",
+                issue.issue_type, issue.record_id,
+            )
+            return False
+
+        conditions = [
+            Sale.id == issue.record_id,
+            Sale.organization_id == organization_id,
+        ]
+        if branch_ids is not None:
+            conditions.append(Sale.branch_id.in_(branch_ids))
+
+        result = await db.execute(
+            select(Sale).where(*conditions).with_for_update()
+        )
+        sale = result.scalar_one_or_none()
         if not sale:
             logger.warning(
-                "Cannot fix issue: sale %s not found", issue.record_id,
+                "Cannot fix issue: sale %s not found in organization or branch scope",
+                issue.record_id,
             )
             return False
         
@@ -344,6 +400,7 @@ class SyncIntegrityService:
         db: AsyncSession,
         organization_id: uuid.UUID,
         branch_id: Optional[uuid.UUID] = None,
+        branch_ids: Optional[List[uuid.UUID]] = None,
     ) -> Dict[str, Any]:
         """
         Get summary of sync status for all sales in the organization/branch.
@@ -357,6 +414,8 @@ class SyncIntegrityService:
         conditions = [Sale.organization_id == organization_id]
         if branch_id:
             conditions.append(Sale.branch_id == branch_id)
+        elif branch_ids is not None:
+            conditions.append(Sale.branch_id.in_(branch_ids))
         
         # Get sync status distribution
         stmt = select(

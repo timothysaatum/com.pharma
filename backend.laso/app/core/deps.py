@@ -1,3 +1,4 @@
+import json
 from typing import Optional
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -271,6 +272,62 @@ def get_user_branches(
     return current_user.assigned_branches
 
 
+def normalize_branch_ids(value) -> list[uuid.UUID]:
+    """Normalize persisted branch assignments to UUIDs."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    branch_ids: list[uuid.UUID] = []
+    for item in value:
+        if isinstance(item, uuid.UUID):
+            branch_ids.append(item)
+            continue
+        try:
+            branch_ids.append(uuid.UUID(str(item)))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return branch_ids
+
+
+def get_branch_scope(
+    current_user: User,
+    branch_id: Optional[uuid.UUID] = None,
+) -> tuple[Optional[uuid.UUID], Optional[list[uuid.UUID]]]:
+    """Resolve the branch filter a caller is authorized to use.
+
+    Returns ``(branch_id, branch_ids)``:
+    - super admin: explicit branch when requested, otherwise org-wide
+    - branch-scoped user: explicit assigned branch, otherwise all assigned
+    - user without assignments: 403
+    """
+    assigned = normalize_branch_ids(getattr(current_user, "assigned_branches", None))
+
+    if getattr(current_user, "is_super_admin", False):
+        return branch_id, None
+
+    if not assigned:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No branches assigned. Contact an administrator.",
+        )
+
+    if branch_id is not None:
+        if branch_id not in assigned:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You don't have access to this branch",
+            )
+        return branch_id, None
+
+    return None, assigned
+
+
 async def verify_branch_access(
     branch_id: uuid.UUID,
     current_user: User = Depends(get_current_user)
@@ -285,15 +342,17 @@ async def verify_branch_access(
     if current_user.is_super_admin:
         return branch_id
     
+    assigned = normalize_branch_ids(getattr(current_user, "assigned_branches", None))
+
     # Users with no assigned branches cannot access any branch
-    if not current_user.assigned_branches:
+    if not assigned:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No branches assigned. Contact an administrator.",
         )
     
     # Other users must have branch in their assigned list
-    if branch_id not in current_user.assigned_branches:
+    if branch_id not in assigned:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied to this branch",
