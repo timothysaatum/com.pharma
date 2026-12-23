@@ -22,11 +22,15 @@ pytestmark = pytest.mark.skipif(
     reason="needs real PostgreSQL (set TEST_DATABASE_URL to a disposable cluster)",
 )
 
-from app.api.v1.endpoints.prescription_endpoints import _dispensed_counts  # noqa: E402
+from app.api.v1.endpoints.prescription_endpoints import (  # noqa: E402
+    _dispensed_counts,
+    get_prescription,
+)
 from app.models.customer.customer_model import Customer  # noqa: E402
 from app.models.pharmacy.pharmacy_model import Branch  # noqa: E402
 from app.models.prescriptions.prescription_model import Prescription  # noqa: E402
 from app.models.sales.sales_model import Sale  # noqa: E402
+from app.models.user.user_model import User  # noqa: E402
 
 
 def _rx(org_id, branch_id, customer_id, rx_id):
@@ -135,6 +139,20 @@ async def test_counts_each_prescription_separately(db, rx_world):
     counts = await _dispensed_counts(db, [a, b])
     assert counts[a] == 3
     assert counts[b] == 1
+
+
+async def test_detail_count_matches_list_count(db, rx_world):
+    org_id, branch_id, customer_id, cashier = rx_world
+    rx_id = uuid.uuid4()
+    db.add(_rx(org_id, branch_id, customer_id, rx_id))
+    db.add(_sale(org_id, branch_id, customer_id, rx_id, "completed", 1, cashier))
+    db.add(_sale(org_id, branch_id, customer_id, rx_id, "refunded", 2, cashier))
+    await db.commit()
+
+    user = await db.get(User, cashier)
+    detail = await get_prescription(rx_id, db, user)
+
+    assert detail.dispensed_count == 1
 
 
 async def test_the_index_this_relies_on_exists(db, rx_world):

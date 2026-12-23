@@ -789,10 +789,13 @@ async def get_prescription(
         select(Customer).where(Customer.id == prescription.customer_id)
     )
     customer = cust_res.scalar_one_or_none()
+
+    dispensed_count = await _dispensed_counts(db, [prescription.id])
     
     return PrescriptionResponse(
         **{
             **prescription.__dict__,
+            "dispensed_count": dispensed_count.get(prescription.id, 0),
             "is_expired": prescription.expiry_date < date.today(),
             "customer_name": _customer_display_name(customer),
         }
