@@ -48,6 +48,7 @@ from app.models.inventory.branch_inventory import (
 from app.models.inventory.ledger import InventoryMovement
 from app.models.inventory.inventory_model import Drug
 from app.models.inventory.stock_lease import StockLease
+from app.models.pharmacy.pharmacy_model import Branch
 from app.schemas.inventory_schemas import (
     BranchInventoryWithDetails,
     DrugBatchCreate,
@@ -1272,13 +1273,19 @@ class InventoryService:
                 )
 
         async with db.begin_nested():
-            # Lock the BranchInventory row first — this also serializes
-            # concurrent create_batch calls for the same (branch, drug),
-            # including two identical-batch-number receipts racing each
-            # other. DrugBatch has no unique constraint of its own
-            # (deliberately, for CRR conflict resolution), so it cannot
-            # serialize this race on its own. See I6 in
-            # docs/reviews/2026-08-04-inventory-sync-sales-independent-review.md.
+            # The aggregate might not exist yet, so locking BranchInventory
+            # alone cannot serialize two first receipts. Lock the parent
+            # branch row first; concurrent receipts for this branch then see
+            # the aggregate created by the previous transaction. This avoids a
+            # business-key unique constraint, which is incompatible with the
+            # branch_inventory CRR table's single-primary-key requirement.
+            await db.execute(
+                select(Branch.id)
+                .where(Branch.id == batch_data.branch_id)
+                .with_for_update()
+            )
+
+            # Lock the existing aggregate before updating its projection.
             inv_res = await db.execute(
                 select(BranchInventory)
                 .where(
@@ -1356,6 +1363,11 @@ class InventoryService:
                 )
                 inventory.mark_as_pending_sync()
                 db.add(inventory)
+                # The session is configured with autoflush=False. Make this
+                # aggregate visible to _recalculate_inventory_quantity so
+                # that helper updates this row instead of creating a second
+                # branch/drug projection for the same receipt.
+                await db.flush()
 
             # Recalculate total from all batches to resolve drift
             new_quantity = await InventoryService._recalculate_inventory_quantity(

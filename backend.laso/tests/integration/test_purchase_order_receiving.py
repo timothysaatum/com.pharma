@@ -5,6 +5,8 @@ append behavior (I1) and the branch-inventory-lock race guard (I6).
 Regression coverage for docs/reviews/2026-08-04-inventory-sync-sales-independent-review.md.
 """
 
+import asyncio
+import os
 import uuid
 from datetime import date, timedelta
 from decimal import Decimal
@@ -12,7 +14,7 @@ from decimal import Decimal
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.inventory.branch_inventory import BranchInventory, DrugBatch
 from app.models.sales.sales_model import Supplier
@@ -224,3 +226,60 @@ class TestCreateBatchDuplicateBatch:
             )
         ).scalars().all()
         assert len(batches) == 1
+
+        inventories = (
+            await db.execute(
+                select(BranchInventory).where(
+                    BranchInventory.branch_id == branch.id,
+                    BranchInventory.drug_id == drug.id,
+                )
+            )
+        ).scalars().all()
+        assert len(inventories) == 1, "receipt must keep one branch/drug inventory aggregate"
+        assert inventories[0].quantity == 25
+
+    @pytest.mark.skipif(
+        not os.environ.get("TEST_DATABASE_URL", "").startswith("postgresql"),
+        reason="row-lock concurrency needs a disposable PostgreSQL database",
+    )
+    async def test_concurrent_first_receipts_create_one_inventory_aggregate(
+        self, db: AsyncSession, setup_test_data
+    ):
+        from app.schemas.inventory_schemas import DrugBatchCreate
+        from app.services.inventory.inventory_service import InventoryService
+
+        _org, branch, user, drugs, _customer = setup_test_data
+        drug = drugs[0]
+        expiry = date.today() + timedelta(days=365)
+        session_factory = async_sessionmaker(db.bind, expire_on_commit=False)
+
+        async def receive(session: AsyncSession, number: str, quantity: int):
+            await InventoryService.create_batch(
+                session,
+                DrugBatchCreate(
+                    branch_id=branch.id,
+                    drug_id=drug.id,
+                    batch_number=number,
+                    quantity=quantity,
+                    remaining_quantity=quantity,
+                    expiry_date=expiry,
+                ),
+                created_by=user.id,
+            )
+
+        async with session_factory() as first_db, session_factory() as second_db:
+            await asyncio.gather(
+                receive(first_db, "CONCURRENT-A", 10),
+                receive(second_db, "CONCURRENT-B", 15),
+            )
+
+        inventories = (
+            await db.execute(
+                select(BranchInventory).where(
+                    BranchInventory.branch_id == branch.id,
+                    BranchInventory.drug_id == drug.id,
+                )
+            )
+        ).scalars().all()
+        assert len(inventories) == 1
+        assert inventories[0].quantity == 25
