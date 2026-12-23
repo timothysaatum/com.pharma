@@ -5,6 +5,8 @@ import { isOfflineError, parseApiError } from "@/api/client";
 import { prescriptionsApi, type PrescriptionSearchItem } from "@/api/prescriptions";
 import { localRead } from "@/lib/localRead";
 import { writeLocal } from "@/lib/localWrite";
+import { useAppEvent } from "@/lib/events";
+import { formatRefillSummary } from "@/lib/prescriptionRefills";
 import { useAuthStore } from "@/stores/authStore";
 import type { CartItem } from "@/hooks/useCart";
 import type { Prescription, PrescriptionMedication } from "@/types";
@@ -168,6 +170,10 @@ export function PrescriptionSelector({
         return () => ctrl.abort();
     }, [customerId]);
 
+    useAppEvent("prescriptions:changed", () => {
+        void load();
+    });
+
     const selectPrescription = useCallback((id: string) => {
         onSetPrescriptionId(id);
         markVerified();
@@ -308,7 +314,7 @@ export function PrescriptionSelector({
                                 <div className="min-w-0 flex-1">
                                     <p className="text-sm font-semibold text-ink truncate">{rx.prescription_number}</p>
                                     <p className="text-xs text-slate-500 truncate">
-                                        {rx.prescriber_name} · {rx.medications_count} med{rx.medications_count === 1 ? "" : "s"} · {rx.refills_remaining}/{rx.refills_allowed} refills
+                                        {rx.prescriber_name} · {rx.medications_count} med{rx.medications_count === 1 ? "" : "s"} · {formatRefillSummary(rx.refills_remaining, rx.refills_allowed)}
                                     </p>
                                     <p className="text-[10px] text-slate-400">Expires {new Date(rx.expiry_date).toLocaleDateString()}</p>
                                 </div>

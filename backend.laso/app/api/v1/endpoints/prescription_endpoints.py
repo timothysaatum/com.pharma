@@ -525,9 +525,13 @@ async def list_prescriptions(
     if customer_id:
         conditions.append(Prescription.customer_id == customer_id)
 
-    # Default to active prescriptions if no status filter provided
-    effective_status = status_filter or "active"
-    conditions.append(Prescription.status == effective_status)
+    # No status filter means all statuses. The prescriptions screen sends
+    # status_filter="" for its "All statuses" option (which the API client omits
+    # from the query string), so treating an absent filter as "active" made the
+    # All view hide filled/cancelled prescriptions while the active view and the
+    # offline local read disagreed with it.
+    if status_filter:
+        conditions.append(Prescription.status == status_filter)
 
     if not include_expired:
         conditions.append(Prescription.expiry_date >= date.today())

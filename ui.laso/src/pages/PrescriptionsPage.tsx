@@ -10,6 +10,7 @@ import { prescriptionsApi } from "@/api/prescriptions";
 import { localRead } from "@/lib/localRead";
 import { useAppEvent } from "@/lib/events";
 import { writeLocal } from "@/lib/localWrite";
+import { formatRefillSummary } from "@/lib/prescriptionRefills";
 import { isBackendKnownUnreachable, isOfflineOrUnreachable, isOfflineError, parseApiError } from "@/api/client";
 import { useAuthStore } from "@/stores/authStore";
 import type { Prescription, PrescriptionMedication, PrescriptionStatus, Drug } from "@/types";
@@ -759,7 +760,7 @@ export default function PrescriptionsPage() {
                   </p>
                 </td>
                 <td className="px-6 py-4 font-semibold text-slate-700">
-                  {rx.refills_remaining} / {rx.refills_allowed}
+                  {formatRefillSummary(rx.refills_remaining, rx.refills_allowed)}
                   {/* Had no render site anywhere in the app before this change,
                       even though the server wrote it on every dispense. */}
                   {rx.last_refill_date && (
