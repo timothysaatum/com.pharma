@@ -1,3 +1,4 @@
+import ipaddress
 import json
 from typing import Optional
 from fastapi import Depends, HTTPException, status, Request
@@ -328,6 +329,34 @@ def get_branch_scope(
     return None, assigned
 
 
+def _is_trusted_proxy(client_ip: str) -> bool:
+    try:
+        address = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+
+    for trusted in settings.TRUSTED_PROXY_IPS:
+        try:
+            if address in ipaddress.ip_network(trusted, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _forwarded_client_ip(forwarded: str, fallback: str) -> str:
+    """Return the closest untrusted address in an X-Forwarded-For chain."""
+    candidates = [part.strip() for part in forwarded.split(",") if part.strip()]
+    for candidate in reversed(candidates):
+        try:
+            ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if not _is_trusted_proxy(candidate):
+            return candidate
+    return candidates[0] if candidates else fallback
+
+
 async def verify_branch_access(
     branch_id: uuid.UUID,
     current_user: User = Depends(get_current_user)
@@ -364,20 +393,20 @@ async def verify_branch_access(
 def get_client_ip(request: Request) -> str:
     """
     Get client IP address from request
-    Handles proxy headers
+    Handles proxy headers only from configured trusted proxies
     """
-    # Check for forwarded IP (when behind proxy)
-    if settings.TRUST_PROXY_HEADERS:
+    direct_ip = request.client.host if request.client else "unknown"
+
+    if settings.TRUST_PROXY_HEADERS and _is_trusted_proxy(direct_ip):
         forwarded = request.headers.get("X-Forwarded-For")
         if forwarded:
-            return forwarded.split(",")[0].strip()
+            return _forwarded_client_ip(forwarded, direct_ip)
 
         real_ip = request.headers.get("X-Real-IP")
-        if real_ip:
+        if real_ip and not _is_trusted_proxy(real_ip):
             return real_ip
-    
-    # Fall back to direct client
-    return request.client.host if request.client else "unknown"
+
+    return direct_ip
 
 
 def get_user_agent(request: Request) -> str:
