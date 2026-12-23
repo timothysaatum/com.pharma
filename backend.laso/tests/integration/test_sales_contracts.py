@@ -205,7 +205,8 @@ class TestPriceContractsIntegration:
         assert response.sale.total_amount == Decimal("90.00")
         assert response.sale.amount_paid == Decimal("90.00")
         await db.refresh(prescription)
-        assert prescription.refills_remaining == 1
+        # refills_allowed counts refills after the initial dispense.
+        assert prescription.refills_remaining == 2
 
     async def test_staff_contract_processing(self, db: AsyncSession, setup_test_data):
         """Test staff contract processing."""
