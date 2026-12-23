@@ -1396,6 +1396,38 @@ async searchPrescriptions(
     let auditSelect = "";
     let auditJoin = "";
 
+    if (params.search) {
+      values.push(params.search.trim());
+      const originalKeyIndex = values.length;
+      values.push(sqlLike(params.search));
+      const likeIndex = values.length;
+      qualifiers.push(`(
+        EXISTS (
+          SELECT 1 FROM crr_renumber_audit history
+          WHERE history.table_name = 'prescriptions'
+            AND history.loser_id = p.id
+            AND LOWER(history.old_business_key) = LOWER($${originalKeyIndex})
+        )
+        OR LOWER(p.prescription_number) LIKE $${likeIndex} OR
+        LOWER(p.prescriber_name) LIKE $${likeIndex} OR
+        LOWER(p.prescriber_address) LIKE $${likeIndex}
+      )`);
+      auditSelect = `,
+        audit.old_business_key AS renumbered_from,
+        audit.new_business_key AS renumbered_to,
+        audit.renumbered_at,
+        audit.winner_id AS collision_survivor_id`;
+      auditJoin = `LEFT JOIN crr_renumber_audit audit
+        ON audit.table_name = 'prescriptions'
+       AND audit.loser_id = p.id
+       AND LOWER(audit.old_business_key) = LOWER($${originalKeyIndex})
+       AND audit.id = (
+         SELECT MAX(latest.id) FROM crr_renumber_audit latest
+         WHERE latest.table_name = 'prescriptions'
+           AND latest.loser_id = p.id
+           AND LOWER(latest.old_business_key) = LOWER($${originalKeyIndex})
+       )`;
+    }
     if (params.customer_id) {
       values.push(params.customer_id);
       qualifiers.push(`p.customer_id = $${values.length}`);
@@ -1414,38 +1446,6 @@ async searchPrescriptions(
     if (params.branch_id) {
       values.push(params.branch_id);
       qualifiers.push(`p.branch_id = $${values.length}`);
-    }
-    if (params.search) {
-      values.push(params.search.trim());
-      const originalKeyIndex = values.length;
-      values.push(sqlLike(params.search));
-      const likeIndex = values.length;
-      qualifiers.push(`(
-        LOWER(p.prescription_number) LIKE $${likeIndex} OR
-        LOWER(p.prescriber_name) LIKE $${likeIndex} OR
-        LOWER(p.prescriber_address) LIKE $${likeIndex} OR
-        EXISTS (
-          SELECT 1 FROM crr_renumber_audit history
-          WHERE history.table_name = 'prescriptions'
-            AND history.loser_id = p.id
-            AND LOWER(history.old_business_key) = LOWER($${originalKeyIndex})
-        )
-      )`);
-      auditSelect = `,
-        audit.old_business_key AS renumbered_from,
-        audit.new_business_key AS renumbered_to,
-        audit.renumbered_at,
-        audit.winner_id AS collision_survivor_id`;
-      auditJoin = `LEFT JOIN crr_renumber_audit audit
-        ON audit.table_name = 'prescriptions'
-       AND audit.loser_id = p.id
-       AND LOWER(audit.old_business_key) = LOWER($${originalKeyIndex})
-       AND audit.id = (
-         SELECT MAX(latest.id) FROM crr_renumber_audit latest
-         WHERE latest.table_name = 'prescriptions'
-           AND latest.loser_id = p.id
-           AND LOWER(latest.old_business_key) = LOWER($${originalKeyIndex})
-       )`;
     }
 
     const where = qualifiers.length ? `WHERE ${qualifiers.join(" AND ")}` : "";

@@ -247,6 +247,22 @@ beforeEach(async () => {
     stock();
 });
 
+describe("SQLite named parameter binding", () => {
+    it("binds $N placeholders by first appearance, not numeric suffix", async () => {
+        const rows = await (await db()).select<Array<{
+            a: string;
+            b: string;
+            c: string;
+        }>>(
+            "SELECT $2 AS a, $1 AS b, $2 AS c",
+            ["A", "B"],
+        );
+        expect(rows[0]?.a).toBe("A");
+        expect(rows[0]?.b).toBe("B");
+        expect(rows[0]?.c).toBe("A");
+    });
+});
+
 describe("P1 device: S-A, an online sale elsewhere reaches this device", () => {
     it("applying the server's refill event updates the counter", async () => {
         const { applyEventLocally } = await import("@/lib/localProjectors");

@@ -34,17 +34,29 @@ export const OTHER_TERMINAL = "TERM-TEST-OTHER";
 let handle: DatabaseSync | null = null;
 let migrated = false;
 
-/** Adapt one statement's params: localDb speaks $1..$n, node:sqlite wants ?. */
+/**
+ * Adapt one statement's params: localDb speaks $1..$n, node:sqlite wants ?.
+ *
+ * SQLite assigns a positional index to each distinct named parameter ($N) in
+ * order of FIRST APPEARANCE, not by the numeric suffix. Rust binds the values
+ * array positionally, so an out-of-order query such as `WHERE id = $2 AND
+ * x = $1` receives values[0] for $2 and values[1] for $1. Mirror that here or
+ * the in-memory harness hides production failures.
+ */
 function bind(sql: string, values: unknown[]): { sql: string; values: unknown[] } {
   if (!/\$\d+/.test(sql)) return { sql, values: [...values] };
+  const assigned = new Map<string, number>();
   const out: unknown[] = [];
-  return {
-    sql: sql.replace(/\$(\d+)/g, (_, i: string) => {
-      out.push(values[parseInt(i, 10) - 1]);
-      return "?";
-    }),
-    values: out,
-  };
+  const transformed = sql.replace(/\$(\d+)/g, (_, name: string) => {
+    let index = assigned.get(name);
+    if (index === undefined) {
+      index = assigned.size;
+      assigned.set(name, index);
+    }
+    out.push(values[index]);
+    return "?";
+  });
+  return { sql: transformed, values: out };
 }
 
 /**
