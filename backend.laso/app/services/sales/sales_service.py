@@ -40,6 +40,7 @@ from app.models.inventory.branch_inventory import (
 )
 from app.models.inventory.ledger import InventoryMovement
 from app.models.inventory.inventory_model import Drug
+from app.models.pricing.pricing_model import PriceContract
 from app.models.pharmacy.pharmacy_model import Branch, Organization
 from app.models.prescriptions.prescription_model import Prescription
 from app.models.sales.sales_model import Sale, SaleItem, SaleItemBatchAllocation
@@ -325,9 +326,25 @@ class SalesService:
             str(item.drug_id): item.quantity for item in sale_data.items
         }
 
+        contract_matches = str(sale.price_contract_id or "") == str(
+            sale_data.price_contract_id or ""
+        )
+        if sale_data.price_contract_id is None and sale.price_contract_id:
+            # The create path resolves an omitted contract to the organization's
+            # default. Treat that same default as the canonical identity during
+            # a retry, while still rejecting an omitted contract if the saved
+            # sale used a non-default contract.
+            contract_matches = bool(await db.scalar(
+                select(PriceContract.id).where(
+                    PriceContract.id == sale.price_contract_id,
+                    PriceContract.organization_id == sale.organization_id,
+                    PriceContract.is_default_contract == True,
+                )
+            ))
+
         identity_fields_match = all((
             str(sale.branch_id) == str(sale_data.branch_id),
-            str(sale.price_contract_id or "") == str(sale_data.price_contract_id or ""),
+            contract_matches,
             str(sale.customer_id or "") == str(sale_data.customer_id or ""),
             (sale.customer_name or "") == (sale_data.customer_name or ""),
             sale.payment_method == sale_data.payment_method,

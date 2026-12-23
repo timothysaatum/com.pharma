@@ -132,6 +132,7 @@ class TestProcessSale:
             effective_from=date.today() - timedelta(days=1),
             status="active",
             is_active=True,
+            is_default_contract=True,
             created_by=user.id,
         )
         db.add_all([batch, inventory, contract])
@@ -141,7 +142,6 @@ class TestProcessSale:
         sale_data = SaleCreate(
             client_sale_id=checkout_id,
             branch_id=branch.id,
-            price_contract_id=contract.id,
             customer_id=customer.id,
             items=[SaleItemCreate(drug_id=drug.id, quantity=3)],
             payment_method="cash",
