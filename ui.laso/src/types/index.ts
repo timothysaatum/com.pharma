@@ -574,21 +574,23 @@ export interface BranchInventoryWithDetails extends BranchInventory {
     branch_name: string;
     branch_code: string;
     /**
-     * `quantity - reserved_quantity`, floored at 0.
+     * Canonical sellable stock: unexpired batch remaining quantity minus
+     * active leases held by other terminals, floored at 0. Does not subtract
+     * reservations.
+     */
+    sellable_quantity?: number;
+    /**
+     * `sellable_quantity - reserved_quantity`, floored at 0.
      *
-     * The server DOES return this (a Pydantic computed field on
-     * BranchInventoryWithDetails). It is expiry-aware: InventoryService
-     * already replaces `quantity` with the sum of unexpired batches before
-     * serialising, so this is derived from unexpired stock, not raw on-hand.
+     * The server returns this as a Pydantic computed field on
+     * BranchInventoryWithDetails and the local read path computes the same
+     * value. `quantity` is on-hand stock including expired batches; this is
+     * the quantity that can actually be sold.
      */
     available_quantity?: number;
     /**
-     * Sum of remaining_quantity from non-expired batches for this drug/branch.
-     * 0 if all batches are expired or none exist.
-     *
-     * Only the LOCAL read path populates this (localRead.getBranchInventory
-     * computes it in SQL). Server responses omit it — callers fall back to
-     * `available_quantity`, which is equivalent and also expiry-aware.
+     * Legacy local-only alias for `sellable_quantity`. Server responses omit
+     * it; callers should prefer `available_quantity`.
      */
     valid_batch_quantity?: number;
 }

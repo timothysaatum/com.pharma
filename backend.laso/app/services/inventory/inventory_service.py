@@ -36,7 +36,7 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -47,6 +47,7 @@ from app.models.inventory.branch_inventory import (
 )
 from app.models.inventory.ledger import InventoryMovement
 from app.models.inventory.inventory_model import Drug
+from app.models.inventory.stock_lease import StockLease
 from app.schemas.inventory_schemas import (
     BranchInventoryWithDetails,
     DrugBatchCreate,
@@ -291,15 +292,15 @@ class InventoryService:
         """
         Paginated inventory for a branch with joined drug and branch details.
 
-        Calculates drug quantity as the sum of unexpired batches, falling back to
-        BranchInventory.quantity when no valid batches exist (e.g., expired batches
-        or no batches recorded). This ensures manually-set quantities or legacy data
-        are still visible in the UI.
+        ``quantity`` is on-hand stock: the sum of all remaining batches, including
+        expired lots, falling back to ``BranchInventory.quantity`` when no batch
+        rows exist. ``sellable_quantity`` is the canonical unexpired-batch sum
+        minus active leases held by other terminals. ``available_quantity`` is
+        derived in the response schema as ``sellable_quantity - reserved_quantity``.
         """
         from app.models.pharmacy.pharmacy_model import Branch
         from datetime import date
 
-        # Subquery to calculate the sum of remaining quantities for unexpired, non-zero batches
         valid_batch_sum = (
             select(func.coalesce(func.sum(DrugBatch.remaining_quantity), 0))
             .where(
@@ -314,18 +315,65 @@ class InventoryService:
             .scalar_subquery()
         )
 
-        # Combined quantity: use valid_batch_sum if > 0, otherwise fall back to BranchInventory.quantity
-        # This handles cases where:
-        # - Only expired batches exist (valid_batch_sum = 0, but inventory.quantity has legacy value)
-        # - No batches recorded yet (valid_batch_sum = 0, but inventory.quantity was manually set)
-        # - All batches consumed/expired but inventory record still exists with quantity
-        combined_quantity = func.coalesce(
-            func.nullif(valid_batch_sum, 0),
-            BranchInventory.quantity
+        all_batch_sum = (
+            select(func.coalesce(func.sum(DrugBatch.remaining_quantity), 0))
+            .where(
+                DrugBatch.drug_id == BranchInventory.drug_id,
+                DrugBatch.branch_id == BranchInventory.branch_id,
+                DrugBatch.remaining_quantity > 0,
+            )
+            .scalar_subquery()
+        )
+
+        has_batch_rows = (
+            select(DrugBatch.id)
+            .where(
+                DrugBatch.drug_id == BranchInventory.drug_id,
+                DrugBatch.branch_id == BranchInventory.branch_id,
+            )
+            .exists()
+        )
+
+        on_hand_quantity = case(
+            (has_batch_rows, all_batch_sum),
+            else_=BranchInventory.quantity,
+        )
+
+        lease_locked_sum = (
+            select(
+                func.coalesce(
+                    func.sum(StockLease.leased_quantity - StockLease.consumed_quantity),
+                    0,
+                )
+            )
+            .where(
+                StockLease.branch_id == BranchInventory.branch_id,
+                StockLease.drug_id == BranchInventory.drug_id,
+                StockLease.status == "active",
+                StockLease.expires_at > datetime.now(timezone.utc),
+            )
+            .scalar_subquery()
+        )
+        sellable_quantity_expr = case(
+            (
+                valid_batch_sum - lease_locked_sum > 0,
+                valid_batch_sum - lease_locked_sum,
+            ),
+            else_=0,
+        )
+        available_quantity_expr = case(
+            (
+                sellable_quantity_expr - BranchInventory.reserved_quantity > 0,
+                sellable_quantity_expr - BranchInventory.reserved_quantity,
+            ),
+            else_=0,
         )
 
         query = (
-            select(BranchInventory, valid_batch_sum.label("valid_batch_qty"), combined_quantity.label("combined_qty"))
+            select(
+                BranchInventory,
+                on_hand_quantity.label("on_hand_qty"),
+            )
             .join(Drug,   BranchInventory.drug_id   == Drug.id)
             .join(Branch, BranchInventory.branch_id == Branch.id)
             .options(
@@ -347,8 +395,8 @@ class InventoryService:
             count_base = count_base.where(BranchInventory.drug_id == drug_id)
 
         if not include_zero_stock:
-            query      = query.where(combined_quantity > 0)
-            count_base = count_base.where(combined_quantity > 0)
+            query      = query.where(on_hand_quantity > 0)
+            count_base = count_base.where(on_hand_quantity > 0)
 
         if search:
             pattern = f"%{search}%"
@@ -362,8 +410,8 @@ class InventoryService:
             count_base = count_base.where(cond)
 
         if low_stock_only:
-            query      = query.where(combined_quantity <= Drug.reorder_level)
-            count_base = count_base.where(combined_quantity <= Drug.reorder_level)
+            query      = query.where(available_quantity_expr <= Drug.reorder_level)
+            count_base = count_base.where(available_quantity_expr <= Drug.reorder_level)
 
         if drug_type:
             if drug_type == "prescription":
@@ -387,11 +435,18 @@ class InventoryService:
         batch_selling_prices = await InventoryService._get_fefo_batch_selling_prices(
             db=db,
             branch_id=branch_id,
-            drug_ids=[inv.drug_id for inv, _, _ in rows],
+            drug_ids=[inv.drug_id for inv, _ in rows],
+        )
+        from app.services.sync._sellable_qty import compute_sellable_quantities
+
+        sellable_quantities = await compute_sellable_quantities(
+            db=db,
+            branch_id=branch_id,
+            drug_ids=[inv.drug_id for inv, _ in rows],
         )
 
         items: List[BranchInventoryWithDetails] = []
-        for inv, valid_batch_qty, combined_qty in rows:
+        for inv, on_hand_qty in rows:
             drug: Drug             = inv.drug
             branch                 = inv.branch
             catalog_unit_price = Decimal(str(drug.unit_price))
@@ -412,7 +467,8 @@ class InventoryService:
                     id=inv.id,
                     branch_id=inv.branch_id,
                     drug_id=inv.drug_id,
-                    quantity=combined_qty,  # Use combined quantity (valid batches + fallback to inventory.quantity)
+                    quantity=on_hand_qty,
+                    sellable_quantity=sellable_quantities.get(inv.drug_id, 0),
                     reserved_quantity=inv.reserved_quantity,
                     location=inv.location,
                     selling_price=branch_unit_price,

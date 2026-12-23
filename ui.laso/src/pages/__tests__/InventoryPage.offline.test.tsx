@@ -226,6 +226,26 @@ describe("InventoryPage offline write handling", () => {
         Object.defineProperty(navigator, "onLine", { value: true, configurable: true, writable: true });
     });
 
+    it("renders Available from sellable-minus-reserved while Total stays on-hand", async () => {
+        vi.mocked(inventoryApi.getBranchInventory).mockResolvedValue(
+            emptyPage([
+                {
+                    ...inventoryItem,
+                    quantity: 150,
+                    reserved_quantity: 10,
+                    sellable_quantity: 80,
+                    available_quantity: 70,
+                },
+            ])
+        );
+
+        render(<InventoryPage />);
+        const name = await screen.findByText("Paracetamol 500mg");
+        const row = name.closest("tr");
+        expect(row?.textContent).toContain("70");
+        expect(row?.textContent).toContain("150");
+    });
+
     it("falls back to writeLocal.stockAdjustment with the correct payload when inventoryApi.adjust is offline", async () => {
         vi.mocked(inventoryApi.adjust).mockRejectedValue(new OfflineError());
 

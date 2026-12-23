@@ -49,8 +49,19 @@ class BranchInventoryResponse(BranchInventoryBase, TimestampSchema, SyncSchema):
     @computed_field
     @property
     def available_quantity(self) -> int:
-        """Calculate available quantity (serialised in API responses)."""
-        return max(0, self.quantity - self.reserved_quantity)
+        """Sellable stock minus reservations, floored at zero.
+
+        Responses that populate ``sellable_quantity`` (inventory list and sync
+        pull) use it directly. Responses that do not carry sellable data (for
+        example reserve/release acknowledgements) fall back to ``quantity`` so
+        the field remains meaningful without inventing a lease-aware value.
+        """
+        base = (
+            self.sellable_quantity
+            if "sellable_quantity" in self.model_fields_set
+            else self.quantity
+        )
+        return max(0, base - self.reserved_quantity)
     
     model_config = ConfigDict(from_attributes=True)
 

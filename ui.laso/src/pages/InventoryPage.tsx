@@ -37,6 +37,15 @@ import type {
 type ActiveView = "stock" | "low_stock" | "expiring" | "valuation";
 type SidePanel = "batches" | "adjust" | "transfer" | "settings" | null;
 
+function getAvailableQuantity(item: BranchInventoryWithDetails): number {
+    if (typeof item.available_quantity === "number") return item.available_quantity;
+    const base =
+        typeof item.sellable_quantity === "number"
+            ? item.sellable_quantity
+            : item.quantity;
+    return Math.max(0, base - item.reserved_quantity);
+}
+
 // ─── Shared styles ────────────────────────────────────────────────────────────
 
 const inputCls =
@@ -138,7 +147,7 @@ function BatchViewerPanel({
         load();
     }, [load]);
 
-    const available = item.available_quantity ?? (item.quantity - item.reserved_quantity);
+    const available = getAvailableQuantity(item);
 
     const handleEditSuccess = () => {
         setEditingBatch(null);
@@ -315,7 +324,7 @@ function AdjustStockPanel({
     const [error, setError] = useState<string | null>(null);
 
     const selected = ADJUSTMENT_OPTIONS.find((o) => o.value === adjustType)!;
-    const available = item.available_quantity ?? (item.quantity - item.reserved_quantity);
+    const available = getAvailableQuantity(item);
 
     const qty = parseInt(quantity) || 0;
     const isNegative =
@@ -770,7 +779,7 @@ function TransferStockPanel({
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState<string | null>(null);
 
-    const available = item.available_quantity ?? (item.quantity - item.reserved_quantity);
+    const available = getAvailableQuantity(item);
 
     useEffect(() => {
         if (!navigator.onLine || isBackendKnownUnreachable()) {
@@ -1239,7 +1248,7 @@ export default function InventoryPage() {
     };
 
     const stockStatusBadge = (item: BranchInventoryWithDetails) => {
-        const avail = item.available_quantity ?? (item.quantity - item.reserved_quantity);
+        const avail = getAvailableQuantity(item);
         if (avail === 0)
             return <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-red-50 text-red-600">Out of stock</span>;
         if (avail <= item.drug_reorder_level)
@@ -1434,7 +1443,7 @@ export default function InventoryPage() {
                                         </thead>
                                         <tbody className="divide-y divide-slate-100 bg-white">
                                             {inventory.map((item) => {
-                                                const available = item.available_quantity ?? (item.quantity - item.reserved_quantity);
+                                                const available = getAvailableQuantity(item);
                                                 const value = available * Number(item.effective_unit_price);
                                                 const isThisRowLoading = addBatchLoadingId === item.drug_id;
                                                 const isActivePanel = panelItem?.id === item.id;

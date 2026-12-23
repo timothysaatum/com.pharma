@@ -187,7 +187,7 @@ export function DrugSearchPanel({ onAdd, disabledDrugIds }: DrugSearchPanelProps
 
                 const sq: Record<string, number> = {};
                 for (const item of result.items) {
-                    const vbq = item.valid_batch_quantity ?? item.available_quantity ?? item.quantity;
+                    const vbq = item.available_quantity ?? item.valid_batch_quantity ?? item.quantity;
                     sq[item.drug_id] = vbq;
                 }
                 setStockQuantities((prev) => ({ ...prev, ...sq }));
@@ -217,7 +217,7 @@ export function DrugSearchPanel({ onAdd, disabledDrugIds }: DrugSearchPanelProps
 
                 const sq: Record<string, number> = {};
                 for (const item of result.items) {
-                    const vbq = item.valid_batch_quantity ?? item.available_quantity ?? item.quantity;
+                    const vbq = item.available_quantity ?? item.valid_batch_quantity ?? item.quantity;
                     sq[item.drug_id] = vbq;
                 }
                 setStockQuantities((prev) => ({ ...prev, ...sq }));
@@ -241,7 +241,7 @@ export function DrugSearchPanel({ onAdd, disabledDrugIds }: DrugSearchPanelProps
                         setDrugs(newDrugs);
                         const sq: Record<string, number> = {};
                         for (const item of result.items) {
-                            const vbq = item.valid_batch_quantity ?? item.available_quantity ?? item.quantity;
+                            const vbq = item.available_quantity ?? item.valid_batch_quantity ?? item.quantity;
                             sq[item.drug_id] = vbq;
                         }
                         setStockQuantities(sq);

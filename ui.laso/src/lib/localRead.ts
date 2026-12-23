@@ -996,7 +996,7 @@ export const localRead = {
       )`);
     }
     if (params.low_stock_only) {
-      qualifiers.push(`(bi.quantity - bi.reserved_quantity) <= COALESCE(d.reorder_level, 0)`);
+      qualifiers.push(`(bi.sellable_quantity - bi.reserved_quantity) <= COALESCE(d.reorder_level, 0)`);
     }
     if (params.drug_type) {
       values.push(params.drug_type);
@@ -1025,8 +1025,7 @@ export const localRead = {
          d.drug_type as drug_type, d.requires_prescription as requires_prescription,
          d.organization_id as organization_id, d.generic_name as drug_generic_name,
          d.strength as drug_strength, d.tax_rate as drug_tax_rate,
-         d.unit_price as drug_unit_price, d.reorder_level as drug_reorder_level,
-         bi.quantity AS valid_batch_quantity
+         d.unit_price as drug_unit_price, d.reorder_level as drug_reorder_level
        FROM branch_inventory bi
        LEFT JOIN drugs d ON d.id = bi.drug_id
        ${where}
@@ -1037,13 +1036,16 @@ export const localRead = {
 
     console.log(`[LocalRead] getBranchInventory: returning ${rows.length} items for page ${page}`);
     const items = rows.map((row) => {
-      const validBatchQty = toNumber(row.valid_batch_quantity);
+      const quantity = toNumber(row.quantity);
+      const sellableQuantity = toNumber(row.sellable_quantity);
+      const reservedQuantity = toNumber(row.reserved_quantity);
       return {
         id: String(row.id),
         branch_id: String(row.branch_id),
         drug_id: String(row.drug_id),
-        quantity: validBatchQty,
-        reserved_quantity: toNumber(row.reserved_quantity),
+        quantity,
+        sellable_quantity: sellableQuantity,
+        reserved_quantity: reservedQuantity,
         location: row.location === null ? null : String(row.location),
         selling_price: row.selling_price === null ? null : toNumber(row.selling_price),
         sync_status: String(row.sync_status) as any,
@@ -1065,8 +1067,8 @@ export const localRead = {
         drug_reorder_level: toNumber(row.drug_reorder_level),
         branch_name: "",
         branch_code: "",
-        available_quantity: Math.max(0, validBatchQty - toNumber(row.reserved_quantity)),
-        valid_batch_quantity: validBatchQty,
+        available_quantity: Math.max(0, sellableQuantity - reservedQuantity),
+        valid_batch_quantity: sellableQuantity,
       };
     });
 

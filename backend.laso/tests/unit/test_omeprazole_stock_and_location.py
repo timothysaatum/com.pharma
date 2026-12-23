@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import pytest
 from decimal import Decimal
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from app.models.inventory.inventory_model import Drug
 from app.models.inventory.branch_inventory import BranchInventory, DrugBatch
+from app.models.inventory.stock_lease import StockLease
 from app.services.inventory.inventory_service import InventoryService
 
 
@@ -49,6 +50,17 @@ async def test_omeprazole_stock_220_and_location(db, setup_test_data):
         selling_price=18.0,
     )
     db.add(batch)
+    db.add(
+        StockLease(
+            branch_id=branch.id,
+            drug_id=drug.id,
+            terminal_id="another-terminal",
+            leased_quantity=40,
+            consumed_quantity=0,
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+            status="active",
+        )
+    )
     await db.commit()
 
     from app.utils.pagination import PaginationParams
@@ -65,4 +77,5 @@ async def test_omeprazole_stock_220_and_location(db, setup_test_data):
     item = result.items[0]
     assert item.drug_sku == "DEMO-OMEP-20-CAP"
     assert item.quantity == 220
+    assert item.sellable_quantity == 180
     assert item.location == "Shelf G-02"
