@@ -34,9 +34,10 @@ jobs:
             # Install any new dependencies
             pip install -r backend.laso/requirements.txt
 
-            # Run database migrations before the new code can serve traffic
+            # Run database migrations before the new code can serve traffic.
+            # This is an explicit production deploy, so opt in to the guard.
             cd backend.laso
-            alembic upgrade head
+            ALLOW_PRODUCTION_MIGRATION=1 alembic upgrade head
 
             # Restart the backend service only after the migration succeeds
             sudo systemctl restart backend.atlas.service

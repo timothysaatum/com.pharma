@@ -13,6 +13,11 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from app.core.config import get_settings
 settings = get_settings()
 
+from app.core.migration_guard import (
+    assert_migration_allowed,
+    resolve_migration_url,
+)
+
 # Import Base BEFORE importing models
 from app.db.base import Base
 from app.models import *
@@ -44,8 +49,18 @@ if config.config_file_name is not None:
 
 
 def get_migration_url() -> str:
-    """Return a synchronous URL suitable for Alembic's sync engine."""
-    url = make_url(settings.ALEMBIC_DB_URL or settings.DATABASE_URL)
+    """Return a synchronous URL suitable for Alembic's sync engine.
+
+    Refuses protected/production-looking targets unless
+    ALLOW_PRODUCTION_MIGRATION=1 is explicitly set, and never lets an
+    ALEMBIC_DB_URL from .env redirect a test run away from DATABASE_URL.
+    """
+    raw_url = resolve_migration_url(
+        settings_database_url=settings.DATABASE_URL,
+        settings_alembic_db_url=settings.ALEMBIC_DB_URL,
+    )
+    assert_migration_allowed(raw_url)
+    url = make_url(raw_url)
     driver_map = {
         "postgresql+asyncpg": "postgresql+psycopg2",
         "sqlite+aiosqlite": "sqlite",

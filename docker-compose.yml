@@ -41,6 +41,7 @@ services:
         condition: service_healthy
     environment:
       ENVIRONMENT: production
+      ALLOW_PRODUCTION_MIGRATION: "${ALLOW_PRODUCTION_MIGRATION:?Set ALLOW_PRODUCTION_MIGRATION=1 to permit production migrations}"
       DATABASE_URL: ${DATABASE_URL:?Set URL-encoded DATABASE_URL}
       REDIS_URL: ${REDIS_URL:?Set URL-encoded REDIS_URL}
       SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}

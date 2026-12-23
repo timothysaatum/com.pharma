@@ -76,8 +76,12 @@ now refuses to start when PostgreSQL is not at the Alembic head.
 
 ```bash
 cd backend.laso
-alembic upgrade head
+ALLOW_PRODUCTION_MIGRATION=1 alembic upgrade head
 ```
+
+Alembic refuses to run against protected or production-looking targets (from
+`.env` this includes `atlasdb`) unless `ALLOW_PRODUCTION_MIGRATION=1` is set
+explicitly. Test runs cannot be redirected by a `.env` `ALEMBIC_DB_URL`.
 
 ### Seed a Demo Drug Catalog
 
