@@ -7,10 +7,10 @@ from datetime import date
 from typing import Optional
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.deps import get_current_user, get_db, require_permission
+from app.core.deps import get_branch_scope, get_current_user, get_db, require_permission
 from app.models.user.user_model import User
 from app.services.reports.reports_service import ReportsService
 from app.utils.pagination import PaginatedResponse, PaginationParams
@@ -23,26 +23,8 @@ def _resolve_branch_filter(
     branch_id: Optional[uuid.UUID],
     user: User,
 ) -> tuple:
-    """
-    Validate branch access and return (branch_id, branch_ids) for service calls.
-
-    - If branch_id is given and user has access: pass branch_id through.
-    - If branch_id is given but user lacks access: 403.
-    - If branch_id is not given: restrict to the user's assigned branches
-      (pass None for branch_id and the assigned list as branch_ids).
-    - If user has no assigned branches (super_admin etc.): pass None for both.
-    """
-    assigned = [str(b) for b in (user.assigned_branches or [])]
-    if branch_id:
-        if str(branch_id) not in assigned:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You don't have access to this branch",
-            )
-        return branch_id, None
-    if assigned:
-        return None, [uuid.UUID(b) for b in assigned]
-    return None, None
+    """Validate branch access and return the service branch filter."""
+    return get_branch_scope(user, branch_id)
 
 
 @router.get(
@@ -96,6 +78,7 @@ async def get_contract_performance(
     start_date: date = Query(...),
     end_date: date = Query(...),
     contract_id: Optional[uuid.UUID] = Query(None),
+    branch_id: Optional[uuid.UUID] = Query(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -108,15 +91,19 @@ async def get_contract_performance(
     - start_date: Start date for report
     - end_date: End date for report
     - contract_id: Optional specific contract filter
+    - branch_id: Optional branch filter (restricted to assigned branches)
 
     Returns: Performance metrics including revenue, discounts, customer count
     """
+    resolved_branch_id, branch_ids = _resolve_branch_filter(branch_id, current_user)
     return await ReportsService.get_contract_performance(
         db=db,
         organization_id=current_user.organization_id,
         start_date=start_date,
         end_date=end_date,
         contract_id=contract_id,
+        branch_id=resolved_branch_id,
+        branch_ids=branch_ids,
     )
 
 
@@ -141,11 +128,12 @@ async def get_inventory_alerts(
 
     Returns: List of inventory alerts
     """
-    resolved_branch_id, _ = _resolve_branch_filter(branch_id, current_user)
+    resolved_branch_id, branch_ids = _resolve_branch_filter(branch_id, current_user)
     return await ReportsService.get_inventory_alerts(
         db=db,
         organization_id=current_user.organization_id,
         branch_id=resolved_branch_id,
+        branch_ids=branch_ids,
         alert_types=alert_types.split(",") if alert_types else None,
     )
 
@@ -158,6 +146,7 @@ async def get_top_customers(
     start_date: date = Query(...),
     end_date: date = Query(...),
     limit: int = Query(10),
+    branch_id: Optional[uuid.UUID] = Query(None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -170,15 +159,19 @@ async def get_top_customers(
     - start_date: Start date for report
     - end_date: End date for report
     - limit: Number of top customers to return (default: 10)
+    - branch_id: Optional branch filter (restricted to assigned branches)
 
     Returns: Top customers with revenue and transaction data
     """
+    resolved_branch_id, branch_ids = _resolve_branch_filter(branch_id, current_user)
     return await ReportsService.get_top_customers(
         db=db,
         organization_id=current_user.organization_id,
         start_date=start_date,
         end_date=end_date,
         limit=limit,
+        branch_id=resolved_branch_id,
+        branch_ids=branch_ids,
     )
 
 

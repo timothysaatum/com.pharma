@@ -35,12 +35,13 @@ class _FakeDb:
         return _PaymentMethodsResult()
 
 
-def _fake_user(*, has_permission=True):
+def _fake_user(*, has_permission=True, assigned_branches=()):
     """Minimal user stand-in matching the SimpleNamespace fixture pattern used
     across this suite (see tests/unit/test_purchase_order_branch_authorization.py)."""
     return SimpleNamespace(
         organization_id=uuid.uuid4(),
         is_super_admin=False,
+        assigned_branches=list(assigned_branches),
         has_permission=lambda permission: has_permission,
     )
 
@@ -58,13 +59,17 @@ def _current_user_dependency(endpoint):
 async def test_sales_summary_defaults_missing_dates_to_current_utc_day():
     fake_db = _FakeDb()
     before = datetime.now(timezone.utc).date()
+    branch_id = uuid.uuid4()
     response = await stats.get_sales_summary(
         start_date=None,
         end_date=None,
-        branch_id=uuid.uuid4(),
+        branch_id=branch_id,
         db=fake_db,
         organization_id=uuid.uuid4(),
-        current_user=_fake_user(has_permission=True),
+        current_user=_fake_user(
+            has_permission=True,
+            assigned_branches=[branch_id],
+        ),
     )
 
     period = response["period"]
@@ -121,3 +126,42 @@ async def test_top_selling_drugs_allows_user_with_permission():
     result = await checker(current_user=user)
 
     assert result is user
+
+
+@pytest.mark.asyncio
+async def test_sales_summary_rejects_explicit_unassigned_branch():
+    fake_db = _FakeDb()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await stats.get_sales_summary(
+            start_date=None,
+            end_date=None,
+            branch_id=uuid.uuid4(),
+            db=fake_db,
+            organization_id=uuid.uuid4(),
+            current_user=_fake_user(
+                has_permission=True,
+                assigned_branches=[uuid.uuid4()],
+            ),
+        )
+
+    assert exc_info.value.status_code == 403
+    assert fake_db.execute_count == 0
+
+
+@pytest.mark.asyncio
+async def test_sales_summary_rejects_user_without_any_branch():
+    fake_db = _FakeDb()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await stats.get_sales_summary(
+            start_date=None,
+            end_date=None,
+            branch_id=None,
+            db=fake_db,
+            organization_id=uuid.uuid4(),
+            current_user=_fake_user(has_permission=True),
+        )
+
+    assert exc_info.value.status_code == 403
+    assert fake_db.execute_count == 0

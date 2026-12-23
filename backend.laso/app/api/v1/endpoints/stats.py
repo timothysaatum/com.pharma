@@ -6,11 +6,15 @@ import uuid
 from fastapi import Depends, HTTPException, Query, status, APIRouter
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.deps import get_current_active_user, get_organization_id, require_any_permission
+from app.core.deps import get_branch_scope, get_current_active_user, get_organization_id, require_any_permission
 from app.db.dependencies import get_db
 from app.models.user.user_model import User, Permission
 from app.schemas.branch_schemas import BranchResponse, BranchWithStats
 from app.services.branch.branch_service import BranchService
+from app.services.sales.utils.revenue import (
+    finalized_sale_status_clause,
+    net_sale_revenue_expr,
+)
 
 
 router = APIRouter(prefix="/stats")
@@ -115,25 +119,29 @@ async def get_sales_summary(
             detail="End date must be after start date"
         )
     
+    branch_id, branch_ids = get_branch_scope(current_user, branch_id)
+
     # Build base filter
     filters = [
         Sale.organization_id == organization_id,
-        Sale.status == 'completed',
+        finalized_sale_status_clause(),
         Sale.created_at >= start_date,
         Sale.created_at <= end_date
     ]
     
     if branch_id:
         filters.append(Sale.branch_id == branch_id)
+    elif branch_ids is not None:
+        filters.append(Sale.branch_id.in_(branch_ids))
     
     # Get aggregated data
     result = await db.execute(
         select(
             func.count(Sale.id).label('total_sales'),
-            func.sum(Sale.total_amount).label('total_revenue'),
+            func.sum(net_sale_revenue_expr()).label('total_revenue'),
             func.sum(Sale.discount_amount).label('total_discount'),
             func.sum(Sale.tax_amount).label('total_tax'),
-            func.avg(Sale.total_amount).label('average_sale')
+            func.avg(net_sale_revenue_expr()).label('average_sale')
         )
         .where(and_(*filters))
     )
@@ -145,7 +153,7 @@ async def get_sales_summary(
         select(
             Sale.payment_method,
             func.count(Sale.id).label('count'),
-            func.sum(Sale.total_amount).label('amount')
+            func.sum(net_sale_revenue_expr()).label('amount')
         )
         .where(and_(*filters))
         .group_by(Sale.payment_method)
@@ -200,7 +208,9 @@ async def get_top_selling_drugs(
     from sqlalchemy import select, func, and_
     from app.models.sales.sales_model import Sale, SaleItem
     from app.models.inventory.inventory_model import Drug
-    
+
+    branch_id, branch_ids = get_branch_scope(current_user, branch_id)
+
     filters = [
         Sale.organization_id == organization_id,
         Sale.status == 'completed',
@@ -210,6 +220,8 @@ async def get_top_selling_drugs(
     
     if branch_id:
         filters.append(Sale.branch_id == branch_id)
+    elif branch_ids is not None:
+        filters.append(Sale.branch_id.in_(branch_ids))
     
     result = await db.execute(
         select(

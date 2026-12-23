@@ -42,6 +42,10 @@ logger = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────────────────────
 
 from app.services.sales.utils.sale_helpers import resolve_loyalty_tier as _resolve_loyalty_tier, DEFAULT_LOYALTY_THRESHOLDS
+from app.services.sales.utils.revenue import (
+    finalized_sale_status_clause,
+    net_sale_revenue_expr,
+)
 
 
 def _tier_for_points(points: int) -> str:
@@ -550,7 +554,7 @@ class CustomerService:
             select(func.count(Sale.id)).where(
                 Sale.customer_id == customer_id,
                 Sale.created_at >= ninety_days_ago,
-                Sale.status.in_(["completed", "refunded"]),
+                finalized_sale_status_clause(),
             )
         )
         recent_sales = sale_count_result.scalar_one()
@@ -758,12 +762,12 @@ class CustomerService:
         stats_result = await db.execute(
             select(
                 func.count(Sale.id).label("total_purchases"),
-                func.coalesce(func.sum(Sale.total_amount), 0.0).label("total_spent"),
+                func.coalesce(func.sum(net_sale_revenue_expr()), 0.0).label("total_spent"),
                 func.max(Sale.created_at).label("last_purchase_date"),
             ).where(
                 Sale.customer_id == customer.id,
                 Sale.organization_id == customer.organization_id,
-                Sale.status.in_(["completed", "refunded"]),
+                finalized_sale_status_clause(),
             )
         )
         stats = stats_result.one()

@@ -13,6 +13,10 @@ import uuid
 from app.models.pharmacy.pharmacy_model import Branch, Organization
 from app.models.user.user_model import User
 from app.schemas.branch_schemas import BranchCreate, BranchUpdate
+from app.services.sales.utils.revenue import (
+    finalized_sale_status_clause,
+    net_sale_revenue_expr,
+)
 
 
 class BranchService:
@@ -485,11 +489,11 @@ class BranchService:
 
         # Today's sales (UTC-aware range)
         sales_today_query = await db.execute(
-            select(func.sum(Sale.total_amount))
+            select(func.sum(net_sale_revenue_expr()))
             .where(
                 and_(
                     Sale.branch_id == branch_id,
-                    Sale.status == 'completed',
+                    finalized_sale_status_clause(),
                     Sale.created_at >= today_start,
                     Sale.created_at < tomorrow_start,
                 )
@@ -499,11 +503,11 @@ class BranchService:
 
         # Month's sales (UTC-aware range)
         sales_month_query = await db.execute(
-            select(func.sum(Sale.total_amount))
+            select(func.sum(net_sale_revenue_expr()))
             .where(
                 and_(
                     Sale.branch_id == branch_id,
-                    Sale.status == 'completed',
+                    finalized_sale_status_clause(),
                     Sale.created_at >= first_of_month
                 )
             )

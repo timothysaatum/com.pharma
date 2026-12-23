@@ -30,6 +30,11 @@ from app.models.customer.customer_model import Customer
 from app.models.pricing.pricing_model import PriceContract
 from app.models.system_md.sys_models import SystemAlert
 from app.models.user.user_model import User
+from app.services.sales.utils.revenue import (
+    finalized_sale_status_clause,
+    net_sale_revenue_expr,
+    refunded_sale_flag_expr,
+)
 from app.utils.pagination import PaginatedResponse, Paginator, PaginationParams
 from app.schemas.reports_schemas import DailySalesSummaryRow, DrugTurnoverRow
 
@@ -60,64 +65,88 @@ class ReportsService:
         - Net revenue
         - Refund count
         """
-        stmt = (
+        filters = [
+            Sale.organization_id == organization_id,
+            func.date(Sale.created_at) >= start_date,
+            func.date(Sale.created_at) <= end_date,
+            finalized_sale_status_clause(),
+        ]
+        if branch_id:
+            filters.append(Sale.branch_id == branch_id)
+        elif branch_ids is not None:
+            filters.append(Sale.branch_id.in_(branch_ids))
+        if contract_id:
+            filters.append(Sale.price_contract_id == contract_id)
+        if cashier_id:
+            filters.append(Sale.cashier_id == cashier_id)
+
+        sale_rows = (
             select(
-                func.cast(func.date(Sale.created_at), String).label("sale_date"),
-                func.cast(Sale.branch_id, String).label("branch_id"),
-                Branch.name.label("branch_name"),
-                func.cast(Sale.price_contract_id, String).label("contract_id"),
-                PriceContract.contract_name,
-                func.cast(Sale.cashier_id, String).label("cashier_id"),
-                User.full_name.label("cashier_name"),
-                func.count(func.distinct(Sale.id)).label("transaction_count"),
-                func.cast(func.sum(Sale.subtotal), Float).label("gross_revenue"),
-                func.cast(func.sum(Sale.discount_amount), Float).label("total_discount"),
-                func.cast(func.sum(Sale.tax_amount), Float).label("total_tax"),
-                func.cast(func.sum(Sale.total_amount), Float).label("net_revenue"),
-                func.cast(func.coalesce(func.sum(SaleItem.quantity), 0), Integer).label("total_items"),
-                func.cast(func.sum(
-                    case(
-                        (Sale.status == "refunded", 1),
-                        else_=0,
-                    )
-                ), Integer).label("refund_count"),
+                Sale.id.label("sale_id"),
+                func.date(Sale.created_at).label("sale_date"),
+                Sale.branch_id.label("branch_id"),
+                Sale.price_contract_id.label("price_contract_id"),
+                Sale.cashier_id.label("cashier_id"),
+                Sale.subtotal.label("subtotal"),
+                Sale.discount_amount.label("discount_amount"),
+                Sale.tax_amount.label("tax_amount"),
+                net_sale_revenue_expr().label("net_revenue"),
+                refunded_sale_flag_expr().label("is_refund"),
             )
-            .join(Branch, Sale.branch_id == Branch.id)
-            .join(User, Sale.cashier_id == User.id)
-            .outerjoin(
-                PriceContract,
-                Sale.price_contract_id == PriceContract.id,
-            )
-            # Use an outerjoin to SaleItem so sales without explicit item rows
-            # (edge cases) are still included. We aggregate items via SUM
-            # and protect against NULL using COALESCE above.
-            .outerjoin(SaleItem, SaleItem.sale_id == Sale.id)
-            .where(
-                Sale.organization_id == organization_id,
-                func.date(Sale.created_at) >= start_date,
-                func.date(Sale.created_at) <= end_date,
-                Sale.status == "completed",  # Only completed sales
-            )
+            .where(*filters)
+            .subquery()
         )
 
-        if branch_id:
-            stmt = stmt.where(Sale.branch_id == branch_id)
-        elif branch_ids:
-            stmt = stmt.where(Sale.branch_id.in_(branch_ids))
-        if contract_id:
-            stmt = stmt.where(Sale.price_contract_id == contract_id)
-        if cashier_id:
-            stmt = stmt.where(Sale.cashier_id == cashier_id)
+        item_rows = (
+            select(
+                SaleItem.sale_id.label("sale_id"),
+                func.coalesce(func.sum(SaleItem.quantity), 0).label("total_items"),
+            )
+            .join(Sale, Sale.id == SaleItem.sale_id)
+            .where(*filters)
+            .group_by(SaleItem.sale_id)
+            .subquery()
+        )
 
-        stmt = stmt.group_by(
-            func.date(Sale.created_at),
-            Sale.branch_id,
-            Branch.name,
-            Sale.price_contract_id,
-            PriceContract.contract_name,
-            Sale.cashier_id,
-            User.full_name,
-        ).order_by(func.date(Sale.created_at).desc())
+        stmt = (
+            select(
+                func.cast(sale_rows.c.sale_date, String).label("sale_date"),
+                func.cast(sale_rows.c.branch_id, String).label("branch_id"),
+                Branch.name.label("branch_name"),
+                func.cast(sale_rows.c.price_contract_id, String).label("contract_id"),
+                PriceContract.contract_name,
+                func.cast(sale_rows.c.cashier_id, String).label("cashier_id"),
+                User.full_name.label("cashier_name"),
+                func.count(sale_rows.c.sale_id).label("transaction_count"),
+                func.cast(func.sum(sale_rows.c.subtotal), Float).label("gross_revenue"),
+                func.cast(func.sum(sale_rows.c.discount_amount), Float).label("total_discount"),
+                func.cast(func.sum(sale_rows.c.tax_amount), Float).label("total_tax"),
+                func.cast(func.sum(sale_rows.c.net_revenue), Float).label("net_revenue"),
+                func.cast(
+                    func.coalesce(func.sum(item_rows.c.total_items), 0),
+                    Integer,
+                ).label("total_items"),
+                func.cast(func.sum(sale_rows.c.is_refund), Integer).label("refund_count"),
+            )
+            .select_from(sale_rows)
+            .join(Branch, sale_rows.c.branch_id == Branch.id)
+            .join(User, sale_rows.c.cashier_id == User.id)
+            .outerjoin(
+                PriceContract,
+                sale_rows.c.price_contract_id == PriceContract.id,
+            )
+            .outerjoin(item_rows, item_rows.c.sale_id == sale_rows.c.sale_id)
+            .group_by(
+                sale_rows.c.sale_date,
+                sale_rows.c.branch_id,
+                Branch.name,
+                sale_rows.c.price_contract_id,
+                PriceContract.contract_name,
+                sale_rows.c.cashier_id,
+                User.full_name,
+            )
+            .order_by(sale_rows.c.sale_date.desc())
+        )
 
         paginator = Paginator(db)
         return await paginator.paginate_rows(
@@ -133,6 +162,8 @@ class ReportsService:
         start_date: date,
         end_date: date,
         contract_id: Optional[uuid.UUID] = None,
+        branch_id: Optional[uuid.UUID] = None,
+        branch_ids: Optional[List[uuid.UUID]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Contract performance metrics: revenue, discount usage, customer count.
@@ -144,7 +175,7 @@ class ReportsService:
                 PriceContract.contract_name,
                 PriceContract.contract_type,
                 func.count(func.distinct(Sale.id)).label("sales_count"),
-                func.sum(Sale.total_amount).label("revenue"),
+                func.sum(net_sale_revenue_expr()).label("revenue"),
                 func.sum(Sale.discount_amount).label("discount_given"),
                 func.avg(Sale.discount_amount).label("avg_discount"),
                 func.count(func.distinct(Sale.customer_id)).label("customer_count"),
@@ -155,19 +186,23 @@ class ReportsService:
                 PriceContract.organization_id == organization_id,
                 func.date(Sale.created_at) >= start_date,
                 func.date(Sale.created_at) <= end_date,
-                Sale.status == "completed",
+                finalized_sale_status_clause(),
             )
         )
 
         if contract_id:
             stmt = stmt.where(PriceContract.id == contract_id)
+        if branch_id:
+            stmt = stmt.where(Sale.branch_id == branch_id)
+        elif branch_ids is not None:
+            stmt = stmt.where(Sale.branch_id.in_(branch_ids))
 
         stmt = stmt.group_by(
             PriceContract.id,
             PriceContract.contract_code,
             PriceContract.contract_name,
             PriceContract.contract_type,
-        ).order_by(func.sum(Sale.total_amount).desc().nullsfirst())
+        ).order_by(func.sum(net_sale_revenue_expr()).desc().nullsfirst())
 
         result = await db.execute(stmt)
         rows = result.fetchall()
@@ -192,6 +227,7 @@ class ReportsService:
         db: AsyncSession,
         organization_id: uuid.UUID,
         branch_id: Optional[uuid.UUID] = None,
+        branch_ids: Optional[List[uuid.UUID]] = None,
         alert_types: Optional[List[str]] = None,  # ['LOW_STOCK', 'EXPIRING_SOON', 'EXPIRED']
     ) -> List[Dict[str, Any]]:
         """
@@ -225,6 +261,8 @@ class ReportsService:
             )
             if branch_id:
                 stmt = stmt.where(BranchInventory.branch_id == branch_id)
+            elif branch_ids is not None:
+                stmt = stmt.where(BranchInventory.branch_id.in_(branch_ids))
 
             result = await db.execute(stmt)
             for row in result.fetchall():
@@ -272,6 +310,8 @@ class ReportsService:
             )
             if branch_id:
                 stmt = stmt.where(DrugBatch.branch_id == branch_id)
+            elif branch_ids is not None:
+                stmt = stmt.where(DrugBatch.branch_id.in_(branch_ids))
 
             result = await db.execute(stmt)
             for row in result.fetchall():
@@ -300,6 +340,8 @@ class ReportsService:
         start_date: date,
         end_date: date,
         limit: int = 50,
+        branch_id: Optional[uuid.UUID] = None,
+        branch_ids: Optional[List[uuid.UUID]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Top customers by revenue, loyalty tier, purchase count.
@@ -312,7 +354,7 @@ class ReportsService:
                 Customer.loyalty_tier,
                 Customer.loyalty_points,
                 func.count(Sale.id).label("purchase_count"),
-                func.sum(Sale.total_amount).label("total_spent"),
+                func.sum(net_sale_revenue_expr()).label("total_spent"),
                 func.max(Sale.created_at).label("last_purchase"),
                 func.count(func.distinct(func.date(Sale.created_at))).label(
                     "visit_days"
@@ -324,7 +366,17 @@ class ReportsService:
                 Customer.organization_id == organization_id,
                 func.date(Sale.created_at) >= start_date,
                 func.date(Sale.created_at) <= end_date,
+                finalized_sale_status_clause(),
             )
+        )
+
+        if branch_id:
+            stmt = stmt.where(Sale.branch_id == branch_id)
+        elif branch_ids is not None:
+            stmt = stmt.where(Sale.branch_id.in_(branch_ids))
+
+        stmt = (
+            stmt
             .group_by(
                 Customer.id,
                 Customer.first_name,
@@ -333,7 +385,7 @@ class ReportsService:
                 Customer.loyalty_tier,
                 Customer.loyalty_points,
             )
-            .order_by(func.sum(Sale.total_amount).desc().nullsfirst())
+            .order_by(func.sum(net_sale_revenue_expr()).desc().nullsfirst())
             .limit(limit)
         )
 
@@ -390,7 +442,7 @@ class ReportsService:
 
         if branch_id:
             stmt = stmt.where(Sale.branch_id == branch_id)
-        elif branch_ids:
+        elif branch_ids is not None:
             stmt = stmt.where(Sale.branch_id.in_(branch_ids))
 
         stmt = (
