@@ -6,7 +6,8 @@ from sqlalchemy.orm import selectinload
 from fastapi import HTTPException, status
 import uuid
 
-from app.models.user.user_model import User, UserSession
+from app.models.user.user_model import Role, User, UserSession
+from app.models.pharmacy.pharmacy_model import Branch
 from app.schemas.user_schema import (
     UserCreate, LoginRequest
 )
@@ -94,6 +95,80 @@ class AuthService:
         await db.refresh(user)
 
         return user
+
+    @staticmethod
+    async def validate_branch_assignments(
+        db: AsyncSession,
+        organization_id: uuid.UUID,
+        assigned_branches,
+    ) -> None:
+        requested = set(assigned_branches or [])
+        if not requested:
+            return
+
+        result = await db.execute(
+            select(Branch.id).where(
+                Branch.organization_id == organization_id,
+                Branch.id.in_(requested),
+                Branch.is_deleted.is_(False),
+            )
+        )
+        found = set(result.scalars().all())
+        if found != requested:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="One or more branches do not belong to your organization",
+            )
+
+    @staticmethod
+    async def resolve_role_assignments(
+        db: AsyncSession,
+        organization_id: uuid.UUID,
+        role_ids,
+        current_user: Optional[User] = None,
+    ) -> list[Role]:
+        requested = list(dict.fromkeys(role_ids or []))
+        if not requested:
+            return []
+
+        result = await db.execute(
+            select(Role).where(
+                Role.organization_id == organization_id,
+                Role.id.in_(requested),
+            )
+        )
+        roles = list(result.scalars().all())
+        if len(roles) != len(requested):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="One or more roles do not belong to your organization",
+            )
+
+        if current_user is not None and not current_user.is_super_admin:
+            max_level = max(
+                (role.level for role in (current_user.roles or [])),
+                default=0,
+            )
+            effective_permissions = current_user.get_effective_permissions()
+            for role in roles:
+                if role.level > max_level:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=(
+                            f"Cannot assign role '{role.name}' at level "
+                            f"{role.level}. Your highest role level is {max_level}."
+                        ),
+                    )
+                requested_permissions = set(role.permissions or [])
+                if "*" in requested_permissions or not requested_permissions.issubset(
+                    effective_permissions
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"You cannot grant permissions you don't have: {role.name}",
+                    )
+
+        return roles
 
     @staticmethod
     def _as_utc(value: Optional[datetime]) -> Optional[datetime]:

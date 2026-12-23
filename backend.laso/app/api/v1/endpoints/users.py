@@ -6,7 +6,7 @@ from typing import Optional
 import uuid
 
 from app.core.deps import get_db, require_permission, get_client_ip, get_user_agent
-from app.models.user.user_model import User, Role, Permission
+from app.models.user.user_model import User, Permission
 from app.schemas.user_schema import UserCreate, UserUpdate, UserResponse, AdminPasswordReset
 from app.services.auth.auth_service import AuthService
 from app.services.audit_service import AuditService
@@ -192,6 +192,18 @@ async def create_user(
     if not current_user.is_super_admin:
         _ensure_manager_branch_assignment(current_user, user_data.assigned_branches)
 
+    await AuthService.validate_branch_assignments(
+        db,
+        current_user.organization_id,
+        user_data.assigned_branches,
+    )
+    roles = await AuthService.resolve_role_assignments(
+        db,
+        current_user.organization_id,
+        user_data.role_ids,
+        current_user=current_user,
+    )
+
     user = await AuthService.create_user(db, user_data)
 
     # Eager-load roles to avoid greenlet error on lazy access after commit
@@ -200,16 +212,8 @@ async def create_user(
     )
     user = result.scalar_one()
 
-    # Assign roles if provided
-    role_ids = user_data.role_ids
-    if role_ids:
-        result = await db.execute(
-            select(Role).where(
-                Role.organization_id == current_user.organization_id,
-                Role.id.in_(role_ids)
-            )
-        )
-        user.roles = list(result.scalars().all())
+    if roles:
+        user.roles = roles
         await db.commit()
 
         # Reload with updated roles
@@ -258,6 +262,13 @@ async def update_user(
         if update_data.assigned_branches is not None:
             _ensure_manager_branch_assignment(current_user, update_data.assigned_branches)
 
+    if update_data.assigned_branches is not None:
+        await AuthService.validate_branch_assignments(
+            db,
+            current_user.organization_id,
+            update_data.assigned_branches,
+        )
+
     # Apply updates
     from datetime import datetime, timezone
 
@@ -265,13 +276,12 @@ async def update_user(
 
     if "role_ids" in changes:
         role_ids = changes.pop("role_ids")
-        result = await db.execute(
-            select(Role).where(
-                Role.organization_id == current_user.organization_id,
-                Role.id.in_(role_ids)
-            )
+        user.roles = await AuthService.resolve_role_assignments(
+            db,
+            current_user.organization_id,
+            role_ids,
+            current_user=current_user,
         )
-        user.roles = list(result.scalars().all())
 
     for field, value in changes.items():
         setattr(user, field, value)

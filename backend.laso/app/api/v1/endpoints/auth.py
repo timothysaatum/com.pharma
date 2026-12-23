@@ -15,7 +15,7 @@ from app.schemas.user_schema import (
     RefreshTokenRequest, PasswordChange, ForcePasswordChange,
     MfaSetupResponse, MfaVerifyRequest, MfaDisableRequest,
 )
-from app.models.user.user_model import User, Role
+from app.models.user.user_model import User
 
 settings = get_settings()
 
@@ -33,27 +33,54 @@ async def register_user(
     Register a new user (Admin only)
     
     - **Requires**: manage_users permission
-    - **Validates**: username, email uniqueness and password strength
+    - **Validates**: username, email uniqueness, password strength, role and branch scope
     - **Returns**: Created user information
     """
+    organization_id = current_user.organization_id
+    user_data = user_data.model_copy(
+        update={"organization_id": organization_id}
+    )
+
+    requested_branches = set(user_data.assigned_branches or [])
+    if not current_user.is_super_admin:
+        manager_branches = set(current_user.assigned_branches or [])
+        if not manager_branches:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="No branches assigned. Cannot create users.",
+            )
+        if not requested_branches:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Assign the user to at least one of your branches",
+            )
+        if not requested_branches.issubset(manager_branches):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Managers can only assign users to their own branches",
+            )
+
+    await AuthService.validate_branch_assignments(
+        db,
+        organization_id,
+        requested_branches,
+    )
+    roles = await AuthService.resolve_role_assignments(
+        db,
+        organization_id,
+        user_data.role_ids,
+        current_user=current_user,
+    )
+
     user = await AuthService.create_user(db, user_data)
 
-    # Re-fetch with roles eagerly loaded so UserResponse serialisation
-    # does not trigger a MissingGreenlet outside the async context.
     result = await db.execute(
         select(User).where(User.id == user.id).options(selectinload(User.roles))
     )
     user = result.scalar_one()
 
-    # Assign roles if provided
-    if user_data.role_ids:
-        result = await db.execute(
-            select(Role).where(
-                Role.organization_id == current_user.organization_id,
-                Role.id.in_(user_data.role_ids)
-            )
-        )
-        user.roles = list(result.scalars().all())
+    if roles:
+        user.roles = roles
         await db.commit()
 
         result = await db.execute(
