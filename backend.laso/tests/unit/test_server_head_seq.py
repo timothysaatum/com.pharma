@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.endpoints.event_sync_endpoints import pull_events
 from app.schemas.event_envelope import EventPullResponse
-from app.models.pharmacy.pharmacy_model import Organization
+from app.models.pharmacy.pharmacy_model import Branch, Organization
 from app.models.user.user_model import User
 
 pytestmark = pytest.mark.asyncio
@@ -297,3 +297,126 @@ async def test_field_is_always_present_in_the_serialised_payload(db: AsyncSessio
     assert payload["server_head_seq"] == 1
     # Additive with a default, so an older client that ignores it is unaffected.
     assert EventPullResponse.model_fields["server_head_seq"].default == 0
+
+
+async def test_branch_scoped_pull_includes_org_level_events_only(
+    db: AsyncSession,
+):
+    """Branch filtering must keep org-level (nil-branch) reference events.
+
+    Drug/category/customer/price-contract events are emitted with the nil UUID
+    as ``branch_id``. A branch-scoped device that filtered them out advanced
+    past them while still receiving branch stock events, leaving local
+    inventory rows joined against missing drug rows.
+    """
+    org = Organization(
+        id=uuid.uuid4(),
+        name=f"Branch Org {uuid.uuid4().hex[:6]}",
+        type="pharmacy",
+        tax_id=f"TAX-{uuid.uuid4().hex[:8]}",
+        settings={},
+    )
+    db.add(org)
+    await db.flush()
+
+    branch_a = Branch(
+        id=uuid.uuid4(),
+        organization_id=org.id,
+        name="Branch A",
+        code=f"A-{uuid.uuid4().hex[:6]}",
+        is_active=True,
+        is_deleted=False,
+    )
+    branch_b = Branch(
+        id=uuid.uuid4(),
+        organization_id=org.id,
+        name="Branch B",
+        code=f"B-{uuid.uuid4().hex[:6]}",
+        is_active=True,
+        is_deleted=False,
+    )
+    db.add_all([branch_a, branch_b])
+    await db.flush()
+
+    user = User(
+        id=uuid.uuid4(),
+        organization_id=org.id,
+        username=f"branch_user_{uuid.uuid4().hex[:6]}",
+        email=f"branch_{uuid.uuid4().hex[:6]}@test.local",
+        password_hash="hash",
+        full_name="Branch User",
+        is_super_admin=False,
+        is_active=True,
+        assigned_branches=[branch_a.id],
+    )
+    db.add(user)
+    await db.flush()
+
+    rows = [
+        (1, "drug", "drug_created", uuid.UUID(int=0)),
+        (2, "drug", "drug_updated", branch_b.id),
+        (3, "branch_inventory", "branch_inventory_created", branch_a.id),
+        (4, "drug_category", "drug_category_created", uuid.UUID(int=0)),
+    ]
+    for seq, aggregate_type, event_type, branch_id in rows:
+        await db.execute(
+            text(
+                """
+                INSERT INTO event_log
+                    (event_id, org_id, seq, aggregate_id, aggregate_type,
+                     event_type, schema_version, payload, dependencies,
+                     authored_at, authored_by, branch_id, hash_self,
+                     hash_prev, received_at)
+                VALUES
+                    (:event_id, :org_id, :seq, :agg_id, :aggregate_type,
+                     :event_type, 1, :payload, :deps,
+                     :authored_at, :authored_by, :branch_id, :hash_self,
+                     :hash_prev, :authored_at)
+                """
+            ),
+            {
+                "event_id": _ulid(),
+                "org_id": str(org.id),
+                "seq": seq,
+                "agg_id": str(uuid.uuid4()),
+                "aggregate_type": aggregate_type,
+                "event_type": event_type,
+                "payload": "{}",
+                "deps": [],
+                "authored_at": datetime.now(timezone.utc),
+                "authored_by": str(user.id),
+                "branch_id": str(branch_id),
+                "hash_self": "0" * 64,
+                "hash_prev": "0" * 64,
+            },
+        )
+    await db.flush()
+
+    response = await pull_events(
+        after_seq=0,
+        limit=100,
+        aggregate_types=None,
+        current_user=user,
+        db=db,
+    )
+
+    assert [event.seq for event in response.events] == [1, 3, 4]
+    assert [event.branch_id for event in response.events] == [
+        uuid.UUID(int=0),
+        branch_a.id,
+        uuid.UUID(int=0),
+    ]
+    assert response.next_after_seq == 4
+    assert response.server_head_seq == 4
+
+    # The repair path asks for one aggregate_type at a time. The sentinel must
+    # remain visible there too, or scoped re-pull would still miss the drugs.
+    filtered = await pull_events(
+        after_seq=0,
+        limit=100,
+        aggregate_types=["drug"],
+        current_user=user,
+        db=db,
+    )
+    assert [event.seq for event in filtered.events] == [1]
+    assert filtered.events[0].branch_id == uuid.UUID(int=0)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -26,7 +27,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.deps import get_current_active_user, get_db
+from app.core.deps import (
+    get_branch_scope,
+    get_current_active_user,
+    get_db,
+    normalize_branch_ids,
+)
 from app.models.user.user_model import User
 from app.schemas.event_envelope import (
     MAX_PUSH_BATCH,
@@ -37,6 +43,7 @@ from app.schemas.event_envelope import (
     EventStatus,
 )
 from app.services.sync.eventlog import EventRouter
+from app.services.sync.eventlog.stock_emitter import ORG_LEVEL_BRANCH
 
 # Importing the projectors package registers every concrete projector
 # against ProjectorRegistry at import-time. Do NOT remove — without this
@@ -53,16 +60,17 @@ DEFAULT_PULL_LIMIT = 200
 MAX_PULL_LIMIT = 500
 
 
-def _user_can_use_branch(current_user: User, branch_id) -> bool:
-    """Whether ``branch_id`` is in the user's assigned branches list.
-
-    ``assigned_branches`` may be empty for org-admin users — treat those
-    as having access to all branches in their org.
-    """
-    assigned = current_user.assigned_branches or []
-    if not assigned:
-        return True
-    return str(branch_id) in {str(value) for value in assigned}
+def _branch_filter(branch_ids: Optional[List[uuid.UUID]]) -> tuple[str, Dict[str, Any]]:
+    if branch_ids is None:
+        return "", {}
+    visible_branch_ids = [str(branch_id) for branch_id in branch_ids]
+    org_level_branch = str(ORG_LEVEL_BRANCH)
+    if org_level_branch not in visible_branch_ids:
+        visible_branch_ids.append(org_level_branch)
+    return (
+        " AND branch_id = ANY(CAST(:branch_ids AS uuid[]))",
+        {"branch_ids": visible_branch_ids},
+    )
 
 
 # ── POST /sync/events ────────────────────────────────────────────────────────
@@ -83,11 +91,7 @@ async def push_events(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> EventPushResponse:
-    if not _user_can_use_branch(current_user, request.branch_id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to this branch.",
-        )
+    get_branch_scope(current_user, request.branch_id)
 
     if len(request.events) > MAX_PUSH_BATCH:
         raise HTTPException(
@@ -113,6 +117,20 @@ async def push_events(
                 ),
             )
 
+    if not current_user.is_super_admin:
+        allowed_branches = set(
+            normalize_branch_ids(current_user.assigned_branches)
+        )
+        for envelope in request.events:
+            if envelope.branch_id not in allowed_branches:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Event {envelope.event_id} targets a branch "
+                        "outside your assigned branches."
+                    ),
+                )
+
     results = await EventRouter.process_batch(db, org_id, request.events)
 
     # Compute the seq the client should resume pull from. If any event
@@ -128,7 +146,8 @@ async def push_events(
             max_seq = r.seq
 
     if max_seq == 0:
-        tail_seq = await _current_tail_seq(db, org_id)
+        _, pull_branch_ids = get_branch_scope(current_user)
+        tail_seq = await _current_tail_seq(db, org_id, pull_branch_ids)
         max_seq = tail_seq
 
     await db.commit()
@@ -172,6 +191,8 @@ async def pull_events(
     db: AsyncSession = Depends(get_db),
 ) -> EventPullResponse:
     org_id = str(current_user.organization_id)
+    _, branch_ids = get_branch_scope(current_user)
+    branch_sql, branch_params = _branch_filter(branch_ids)
 
     # Fetch limit + 1 to detect whether more pages exist without a
     # second round-trip.
@@ -181,7 +202,7 @@ async def pull_events(
         rows = (
             await db.execute(
                 text(
-                    """
+                    f"""
                     SELECT event_id, org_id, seq, aggregate_id,
                            aggregate_type, event_type, schema_version,
                            payload, dependencies, authored_at,
@@ -191,6 +212,7 @@ async def pull_events(
                      WHERE org_id = :org_id
                        AND seq > :after_seq
                        AND aggregate_type = ANY(:agg_types)
+                       {branch_sql}
                      ORDER BY seq
                      LIMIT :fetch_limit
                     """
@@ -200,6 +222,7 @@ async def pull_events(
                     "after_seq": after_seq,
                     "agg_types": aggregate_types,
                     "fetch_limit": fetch_limit,
+                    **branch_params,
                 },
             )
         ).fetchall()
@@ -207,7 +230,7 @@ async def pull_events(
         rows = (
             await db.execute(
                 text(
-                    """
+                    f"""
                     SELECT event_id, org_id, seq, aggregate_id,
                            aggregate_type, event_type, schema_version,
                            payload, dependencies, authored_at,
@@ -216,6 +239,7 @@ async def pull_events(
                       FROM event_log
                      WHERE org_id = :org_id
                        AND seq > :after_seq
+                       {branch_sql}
                      ORDER BY seq
                      LIMIT :fetch_limit
                     """
@@ -224,6 +248,7 @@ async def pull_events(
                     "org_id": org_id,
                     "after_seq": after_seq,
                     "fetch_limit": fetch_limit,
+                    **branch_params,
                 },
             )
         ).fetchall()
@@ -264,7 +289,7 @@ async def pull_events(
     # actual MAX(seq), so the client can tell "you are current" from "you are
     # past my log" and recover. Computed from the index-backed query in
     # _current_tail_seq.
-    server_head_seq = await _current_tail_seq(db, org_id)
+    server_head_seq = await _current_tail_seq(db, org_id, branch_ids)
 
     return EventPullResponse(
         server_clock=datetime.now(timezone.utc),
@@ -292,17 +317,23 @@ def _parse_payload(value: object) -> dict:
     return {}
 
 
-async def _current_tail_seq(db: AsyncSession, org_id: str) -> int:
+async def _current_tail_seq(
+    db: AsyncSession,
+    org_id: str,
+    branch_ids: Optional[List[uuid.UUID]] = None,
+) -> int:
+    branch_sql, branch_params = _branch_filter(branch_ids)
     row = (
         await db.execute(
             text(
-                """
+                f"""
                 SELECT COALESCE(MAX(seq), 0)
                   FROM event_log
                  WHERE org_id = :org_id
+                 {branch_sql}
                 """
             ),
-            {"org_id": org_id},
+            {"org_id": org_id, **branch_params},
         )
     ).first()
     return int(row[0]) if row else 0

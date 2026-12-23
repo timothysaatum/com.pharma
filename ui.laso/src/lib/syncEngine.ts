@@ -32,6 +32,7 @@ import {
 import { RetryBackoff } from "@/lib/syncRetryBackoff";
 import { hydratePriceContractAvailability } from "@/lib/contractCache";
 import { appEvents } from "@/lib/events";
+import { repairOrgLevelReferenceData } from "@/lib/referenceDataRepair";
 import type { SyncStatus } from "@/types";
 
 export type { SyncStatus } from "@/types";
@@ -604,6 +605,7 @@ export class SyncEngine {
 
         this._pulledSeq = await getEventPullSeq(this.organizationId);
         await this.refreshSyncHealth();
+        await this.repairMissingReferenceData();
 
         // Refresh the local conflict cache so the Conflicts page works offline.
         try {
@@ -639,6 +641,25 @@ export class SyncEngine {
             last_sync_error: failure?.error,
             sync_attempts: failure?.attempts ?? 0,
         });
+    }
+
+    private async repairMissingReferenceData(): Promise<void> {
+        if (!this.organizationId) return;
+        try {
+            const result = await repairOrgLevelReferenceData(this.organizationId);
+            if (result.applied > 0 || result.failed > 0) {
+                console.info(
+                    `[SyncEngine] Org-level reference repair: applied=${result.applied} ` +
+                    `failed=${result.failed} ` +
+                    `remainingDrugRefs=${result.after.missingReferencedDrugs} ` +
+                    `remainingCategoryRefs=${result.after.missingReferencedCategories} ` +
+                    `remainingCustomerRefs=${result.after.missingReferencedCustomers} ` +
+                    `remainingContractRefs=${result.after.missingReferencedContracts}`,
+                );
+            }
+        } catch (err) {
+            this.logError(err, "Could not repair org-level reference data");
+        }
     }
 
     private refreshPriceContracts(force = false): void {
@@ -825,52 +846,5 @@ export class SyncEngine {
 
 export const syncEngine = new SyncEngine();
 
-/**
- * One-shot, opt-in re-pull of a single aggregate type from seq 0.
- *
- * WHY IT EXISTS
- * -------------
- * `repairCrossOrgCustomers` deletes foreign-org rows that were poisoning an
- * aggregate id. The matching real-org event for that id is usually far behind
- * this device's cursor, so the ordinary pull will never deliver it again: the
- * row stays missing until the cursor happens to wrap.
- *
- * This deliberately does NOT touch the stored cursor. It issues a scoped
- * `aggregate_types` pull from seq 0 and applies what comes back, so the device
- * keeps its real position in the log and simply replays one aggregate's
- * history. Nothing is lost if it is never called: the cleanup is idempotent and
- * the event will arrive on a fresh device or a full cursor reset.
- *
- * Returns how many envelopes were applied, for logging. Non-fatal.
- */
-export async function repullAggregateOnce(
-    aggregateType: string,
-    organizationId: string,
-): Promise<number> {
-    let applied = 0;
-    let afterSeq = 0;
-    // Bounded so a large history cannot spin forever; the server caps the page.
-    for (let page = 0; page < 200; page += 1) {
-        const response = await syncApi.pullEvents(afterSeq, 200, [aggregateType]);
-        for (const envelope of response.events) {
-            if (envelope.org_id !== organizationId) continue;
-            try {
-                await applyEventLocally(envelope);
-                applied += 1;
-            } catch (err) {
-                console.warn(
-                    `[syncEngine] scoped re-pull could not apply ${envelope.event_id} ` +
-                    `(${envelope.event_type}):`,
-                    err,
-                );
-            }
-        }
-        if (!response.has_more || response.events.length === 0) break;
-        afterSeq = response.next_after_seq;
-    }
-    console.info(
-        `[syncEngine] scoped re-pull of aggregate_type=${aggregateType}: ` +
-        `applied ${applied} envelope(s); stored cursor untouched`,
-    );
-    return applied;
-}
+// Re-exported for callers and tests that imported it from syncEngine.
+export { repullAggregateOnce } from "@/lib/referenceDataRepair";
