@@ -69,6 +69,16 @@ class RequestContextMiddleware:
                 headers.append((b"x-process-time", f"{process_time:.3f}".encode("latin-1")))
                 headers.append((b"x-frame-options", b"DENY"))
                 headers.append((b"x-content-type-options", b"nosniff"))
+                headers.append((b"referrer-policy", b"no-referrer"))
+                headers.append((
+                    b"permissions-policy",
+                    b"camera=(), microphone=(), geolocation=()",
+                ))
+                if scope.get("path") not in ("/docs", "/redoc", "/openapi.json"):
+                    headers.append((
+                        b"content-security-policy",
+                        b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+                    ))
                 if scope.get("scheme") == "https":
                     headers.append((b"strict-transport-security", b"max-age=63072000; includeSubDomains"))
                 message = {**message, "headers": headers}

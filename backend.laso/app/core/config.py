@@ -64,6 +64,11 @@ class Settings(BaseSettings):
     # -------------------------
     DATABASE_URL: str = ""
     ALEMBIC_DB_URL: Optional[str] = None
+    DATABASE_ECHO: bool = False
+    DB_POOL_SIZE: int = Field(default=5, ge=1, le=50)
+    DB_MAX_OVERFLOW: int = Field(default=5, ge=0, le=50)
+    DB_POOL_TIMEOUT: int = Field(default=30, ge=1, le=300)
+    DB_POOL_RECYCLE: int = Field(default=3600, ge=60)
 
     # -------------------------
     # Cache / Redis
@@ -179,6 +184,11 @@ class Settings(BaseSettings):
                     "TRUSTED_PROXY_IPS is required when proxy headers are "
                     "trusted in production."
                 )
+            for origin in self.CORS_ORIGINS:
+                if not origin.startswith("https://"):
+                    raise ValueError(
+                        "CORS_ORIGINS entries must use https:// in production."
+                    )
 
     # -------------------------
     # Validators

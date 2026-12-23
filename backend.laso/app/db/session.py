@@ -11,17 +11,17 @@ is_sqlite = "sqlite" in settings.DATABASE_URL.lower()
 # Build engine kwargs based on database type
 engine_kwargs: dict[str, Any] = {
     "future": True,
-    "echo": settings.ENVIRONMENT.lower() != "production",
+    "echo": bool(settings.DATABASE_ECHO) and not settings.is_production,
 }
 
 # Only add pool settings for databases that support them (PostgreSQL, MySQL)
 if not is_sqlite:
     engine_kwargs.update({
-        "pool_size": 20,
-        "max_overflow": 40,
+        "pool_size": settings.DB_POOL_SIZE,
+        "max_overflow": settings.DB_MAX_OVERFLOW,
         "pool_pre_ping": True,
-        "pool_recycle": 3600,
-        "pool_timeout": 30,
+        "pool_recycle": settings.DB_POOL_RECYCLE,
+        "pool_timeout": settings.DB_POOL_TIMEOUT,
     })
 
 engine = create_async_engine(

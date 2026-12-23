@@ -139,8 +139,14 @@ Common environment variables used by the backend:
 - `REFRESH_TOKEN_EXPIRE_DAYS`
 - `RATE_LIMIT_ENABLED`
 - `CORS_ORIGINS`
+- `TRUST_PROXY_HEADERS`, `TRUSTED_PROXY_IPS`
+- `WEB_CONCURRENCY`
+- `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT`, `DB_POOL_RECYCLE`
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `FROM_EMAIL`
 - `ARKESEL_API_KEY`, `ARKESEL_BASE_URL`, `ARKESEL_SENDER_ID`
+
+Production deployment and rollback steps are documented in
+[`docs/deployment/production.md`](docs/deployment/production.md).
 
 ## Testing
 

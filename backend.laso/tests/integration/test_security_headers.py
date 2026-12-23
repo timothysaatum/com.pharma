@@ -20,6 +20,11 @@ async def test_health_response_has_frame_and_content_type_headers():
     assert resp.status_code == 200
     assert resp.headers["X-Frame-Options"] == "DENY"
     assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert resp.headers["Referrer-Policy"] == "no-referrer"
+    assert "camera=()" in resp.headers["Permissions-Policy"]
+    assert resp.headers["Content-Security-Policy"] == (
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    )
 
 
 @pytest.mark.asyncio

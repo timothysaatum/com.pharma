@@ -12,6 +12,7 @@ Startup sequence:
   6. Lifecycle (DB, notifications)
 """
 import logging
+import os
 
 from fastapi import FastAPI, status
 from fastapi.openapi.utils import get_openapi
@@ -139,9 +140,9 @@ app = FastAPI(
         "Pharmacy management system with inventory, sales, and prescription management"
     ),
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
-    openapi_url="/openapi.json",
+    docs_url=None if settings.is_production else "/docs",
+    redoc_url=None if settings.is_production else "/redoc",
+    openapi_url=None if settings.is_production else "/openapi.json",
 )
 
 register_middleware(app, settings)
@@ -157,12 +158,14 @@ app.include_router(v1_router, prefix=settings.API_PREFIX)
 @app.get("/health", tags=["System"])
 async def health_check():
     """Basic health check — returns 200 OK if the service is running."""
-    return {
+    response = {
         "status": "ok",
         "service": settings.PROJECT_NAME,
         "version": settings.VERSION,
-        "environment": settings.ENVIRONMENT,
     }
+    if not settings.is_production:
+        response["environment"] = settings.ENVIRONMENT
+    return response
 
 
 @app.get("/health/deep", tags=["System"])
@@ -172,12 +175,13 @@ async def deep_health_check():
         "status": "ok",
         "service": settings.PROJECT_NAME,
         "version": settings.VERSION,
-        "environment": settings.ENVIRONMENT,
         "checks": {
             "database": "unknown",
             "redis": "disabled" if not settings.REDIS_URL else "unknown",
         },
     }
+    if not settings.is_production:
+        health_status["environment"] = settings.ENVIRONMENT
 
     try:
         async with engine.begin() as conn:
@@ -248,14 +252,16 @@ app.openapi = custom_openapi
 @app.get("/", tags=["System"])
 async def root():
     """Root endpoint — API information."""
-    return {
+    response = {
         "message": f"Welcome to {settings.PROJECT_NAME}",
         "version": settings.VERSION,
-        "docs": "/docs",
-        "redoc": "/redoc",
         "health": "/health",
         "deep_health": "/health/deep",
     }
+    if not settings.is_production:
+        response["docs"] = "/docs"
+        response["redoc"] = "/redoc"
+    return response
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
@@ -273,5 +279,5 @@ if __name__ == "__main__":
         reload=reload,
         log_level="info" if settings.ENVIRONMENT == "production" else "debug",
         access_log=True,
-        workers=1 if reload else 4,
+        workers=1 if reload else int(os.environ.get("WEB_CONCURRENCY", "2")),
     )

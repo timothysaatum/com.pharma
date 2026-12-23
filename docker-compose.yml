@@ -49,10 +49,25 @@ services:
       TRUST_PROXY_HEADERS: "true"
       TRUSTED_PROXY_IPS: "${TRUSTED_PROXY_IPS:?Set reverse proxy IP or CIDR}"
       FORWARDED_ALLOW_IPS: "${TRUSTED_PROXY_IPS:?Set reverse proxy IP or CIDR}"
-      CORS_ORIGINS: ${CORS_ORIGINS:?Set JSON or comma-separated CORS origins}
-      FRONTEND_URL: ${FRONTEND_URL:?Set public frontend URL}
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set JSON or comma-separated HTTPS CORS origins}
+      FRONTEND_URL: "${FRONTEND_URL:?Set public frontend URL}"
+      WEB_CONCURRENCY: "${WEB_CONCURRENCY:-2}"
+      DB_POOL_SIZE: "${DB_POOL_SIZE:-5}"
+      DB_MAX_OVERFLOW: "${DB_MAX_OVERFLOW:-5}"
+      DB_POOL_TIMEOUT: "${DB_POOL_TIMEOUT:-30}"
     ports:
       - "127.0.0.1:8000:8000"
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/deep', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
 
 volumes:
   pgdata:
