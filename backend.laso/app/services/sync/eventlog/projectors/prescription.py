@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Dict, Optional
 
 from sqlalchemy import text
@@ -70,7 +70,7 @@ class PrescriptionProjector(Projector):
     ) -> ProjectorResult:
         etype = event.event_type
         if etype == "prescription_created":
-            return _validate_created(event)
+            return await _validate_created(event, db)
         if etype in ("prescription_updated", "prescription_cancelled",
                      "prescription_refill_used"):
             return await _validate_mutation(event, db)
@@ -106,7 +106,9 @@ class PrescriptionProjector(Projector):
 # ── validate helpers ─────────────────────────────────────────────────────────
 
 
-def _validate_created(event: EventEnvelope) -> ProjectorResult:
+async def _validate_created(
+    event: EventEnvelope, db: AsyncSession
+) -> ProjectorResult:
     p = event.payload
 
     org_id = p.get("organization_id")
@@ -140,6 +142,17 @@ def _validate_created(event: EventEnvelope) -> ProjectorResult:
         return _reject("invalid_status",
                        f"status={status!r} not in {sorted(_VALID_STATUSES)}")
 
+    try:
+        issue = date.fromisoformat(str(p["issue_date"])[:10])
+        expiry = date.fromisoformat(str(p["expiry_date"])[:10])
+    except ValueError:
+        return _reject("invalid_dates", "issue_date and expiry_date must be valid ISO dates")
+    if expiry <= issue:
+        return _reject(
+            "invalid_dates",
+            f"expiry_date ({expiry.isoformat()}) must be after issue_date ({issue.isoformat()})",
+        )
+
     refills_allowed = int(p.get("refills_allowed", 0))
     refills_remaining = int(p.get("refills_remaining", refills_allowed))
     if refills_remaining < 0 or refills_remaining > refills_allowed:
@@ -147,6 +160,27 @@ def _validate_created(event: EventEnvelope) -> ProjectorResult:
             "invalid_refills",
             f"refills_remaining ({refills_remaining}) must be between 0 and "
             f"refills_allowed ({refills_allowed})",
+        )
+
+    duplicate = (
+        await db.execute(
+            text(
+                "SELECT id FROM prescriptions"
+                " WHERE organization_id = :org_id"
+                "   AND prescription_number = :prescription_number"
+                " LIMIT 1"
+            ),
+            {
+                "org_id": str(event.org_id),
+                "prescription_number": p["prescription_number"],
+            },
+        )
+    ).first()
+    if duplicate is not None and str(getattr(duplicate, "id", "")) != str(event.aggregate_id):
+        return _reject(
+            "duplicate_prescription_number",
+            f"Prescription number '{p['prescription_number']}' already exists "
+            f"for organization {event.org_id}",
         )
 
     return ProjectorResult(status=ProjectorStatus.OK)
@@ -158,7 +192,9 @@ async def _validate_mutation(
     row = (
         await db.execute(
             text(
-                "SELECT id FROM prescriptions"
+                "SELECT id, refills_allowed, refills_remaining,"
+                " issue_date, expiry_date"
+                " FROM prescriptions"
                 " WHERE id = :rx_id"
                 "   AND organization_id = :org_id"
             ),
@@ -174,6 +210,40 @@ async def _validate_mutation(
             f"Prescription {event.aggregate_id} not found for org {event.org_id}. "
             "Client must declare prescription_created as a dependency.",
         )
+
+    p = event.payload
+    if event.event_type == "prescription_updated" and "refills_allowed" in p:
+        try:
+            new_allowed = int(p["refills_allowed"])
+            stored_allowed = int(getattr(row, "refills_allowed", 0))
+            stored_remaining = int(getattr(row, "refills_remaining", 0))
+        except (TypeError, ValueError):
+            return _reject("invalid_refills", "refills_allowed must be an integer")
+        used = max(0, stored_allowed - stored_remaining)
+        if new_allowed < used:
+            return _reject(
+                "refills_below_used",
+                f"Cannot set refills_allowed to {new_allowed}; "
+                f"{used} refill(s) already used",
+            )
+
+    if event.event_type == "prescription_updated":
+        stored_issue = getattr(row, "issue_date", None)
+        stored_expiry = getattr(row, "expiry_date", None)
+        if stored_issue is not None and stored_expiry is not None:
+            issue_raw = p.get("issue_date", stored_issue)
+            expiry_raw = p.get("expiry_date", stored_expiry)
+            try:
+                issue = _parse_date(issue_raw)
+                expiry = _parse_date(expiry_raw)
+            except (TypeError, ValueError):
+                issue = expiry = None
+            if issue is None or expiry is None or expiry <= issue:
+                return _reject(
+                    "invalid_dates",
+                    f"expiry_date ({expiry_raw}) must be after issue_date ({issue_raw})",
+                )
+
     return ProjectorResult(status=ProjectorStatus.OK)
 
 

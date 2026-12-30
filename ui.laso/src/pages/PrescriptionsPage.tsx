@@ -10,7 +10,14 @@ import { prescriptionsApi } from "@/api/prescriptions";
 import { localRead } from "@/lib/localRead";
 import { useAppEvent } from "@/lib/events";
 import { writeLocal } from "@/lib/localWrite";
-import { formatRefillSummary } from "@/lib/prescriptionRefills";
+import { createPrescriptionOfflineFirst } from "@/lib/prescriptionCreation";
+import { previewNextPrescriptionNumber } from "@/lib/prescriptionNumber";
+import {
+  describeRefillAllowance,
+  formatRefillSummary,
+  usedRefills,
+  validateRefillsAllowed,
+} from "@/lib/prescriptionRefills";
 import { isBackendKnownUnreachable, isOfflineOrUnreachable, isOfflineError, parseApiError } from "@/api/client";
 import { useAuthStore } from "@/stores/authStore";
 import type { Prescription, PrescriptionMedication, PrescriptionStatus, Drug } from "@/types";
@@ -56,14 +63,24 @@ function today(): string {
 
 function addDays(days: number): string {
   const date = new Date();
-  date.setDate(date.getDate() + days);
+  date.setUTCDate(date.getUTCDate() + days);
   return date.toISOString().slice(0, 10);
 }
 
-function makePrescriptionNumber(): string {
-  const iso = new Date().toISOString();
-  const stamp = iso.replace(/[-]/g, "").replace(/[:]/g, "").replace(/[TZ.]/g, "").slice(0, 14);
-  return `RX-${stamp}`;
+function addDaysTo(dateValue: string, days: number): string {
+  const base = dateValue ? new Date(`${dateValue}T00:00:00Z`) : new Date();
+  if (Number.isNaN(base.getTime())) return addDays(days);
+  base.setUTCDate(base.getUTCDate() + days);
+  return base.toISOString().slice(0, 10);
+}
+
+const EXPIRY_PRESETS = [7, 14, 30, 60, 90];
+
+type FormErrors = Record<string, string>;
+
+function customerName(customer: { first_name?: string | null; last_name?: string | null; full_name?: string | null }): string {
+  const fromParts = `${customer.first_name ?? ""} ${customer.last_name ?? ""}`.trim();
+  return fromParts || customer.full_name || "Registered customer";
 }
 
 function formatDate(value: string) {
@@ -130,7 +147,8 @@ export default function PrescriptionsPage() {
   const [selectedCustomer, setSelectedCustomer] = useState<CustomerQuickLookup | null>(null);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
-  const [prescriptionNumber, setPrescriptionNumber] = useState(makePrescriptionNumber);
+  const [fieldErrors, setFieldErrors] = useState<FormErrors>({});
+  const [prescriptionNumber, setPrescriptionNumber] = useState("");
   const [prescriberName, setPrescriberName] = useState("");
   const [prescriberLicense, setPrescriberLicense] = useState("");
   const [prescriberPhone, setPrescriberPhone] = useState("");
@@ -152,8 +170,9 @@ export default function PrescriptionsPage() {
   const [prescriberFacility, setPrescriberFacility] = useState("");
   const [issueDate, setIssueDate] = useState(today);
   const [expiryDate, setExpiryDate] = useState(() => addDays(30));
-  const [refillsAllowed, setRefillsAllowed] = useState(0);
+  const [refillsAllowed, setRefillsAllowed] = useState("0");
   const [notes, setNotes] = useState("");
+  const [showAdditionalPrescriber, setShowAdditionalPrescriber] = useState(false);
   const [medications, setMedications] = useState<(PrescriptionMedication & { _key: string })[]>([
     {
       drug_id: "",
@@ -182,6 +201,67 @@ export default function PrescriptionsPage() {
     }),
     [activeBranchId, includeExpired, search, status]
   );
+
+  const editBaseline = useMemo(
+    () => (editingId ? items.find((item) => item.id === editingId) ?? null : null),
+    [editingId, items]
+  );
+  const refillFloor = editBaseline
+    ? usedRefills(editBaseline.refills_allowed, editBaseline.refills_remaining)
+    : 0;
+  const refillPreview = Number.parseInt(refillsAllowed, 10);
+
+  useEffect(() => {
+    if (!createOpen || editingId || !activeBranchId) return;
+    let cancelled = false;
+    void previewNextPrescriptionNumber(activeBranchId)
+      .then((number) => {
+        if (!cancelled) setPrescriptionNumber(number);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [createOpen, editingId, activeBranchId]);
+
+  useEffect(() => {
+    if (!createOpen || !editingId || !selectedCustomer) return;
+    if (selectedCustomer.phone || selectedCustomer.email) return;
+    const customerId = selectedCustomer.id;
+    if (!navigator.onLine || isBackendKnownUnreachable()) {
+      const lookup = (localRead as { getCustomerById?: (id: string) => Promise<unknown> }).getCustomerById;
+      if (typeof lookup !== "function") return;
+      void lookup(customerId)
+        .then((raw) => {
+          const customer = raw as { first_name?: string; last_name?: string; phone?: string | null; email?: string | null } | null;
+          if (!customer) return;
+          setSelectedCustomer((prev) => prev && prev.id === customerId
+            ? {
+                ...prev,
+                full_name: customerName(customer) || prev.full_name,
+                phone: customer.phone ?? null,
+                email: customer.email ?? null,
+              }
+            : prev);
+        })
+        .catch(() => {});
+      return;
+    }
+    if (typeof customersApi.getById !== "function") return;
+    void customersApi.getById(customerId)
+      .then((customer) => {
+        if (!customer) return;
+        setSelectedCustomer((prev) => prev && prev.id === customerId
+          ? {
+              ...prev,
+              full_name: customerName(customer) || prev.full_name,
+              phone: customer.phone ?? null,
+              email: customer.email ?? null,
+            }
+          : prev);
+      })
+      .catch(() => {});
+  }, [createOpen, editingId, selectedCustomer]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -294,6 +374,8 @@ export default function PrescriptionsPage() {
 
   const startEdit = (rx: PrescriptionRow) => {
     setEditingId(rx.id);
+    setFieldErrors({});
+    setCreateError(null);
     setSelectedCustomer({
       id: rx.customer_id,
       full_name: rx.customer_name ?? "Customer",
@@ -314,8 +396,9 @@ export default function PrescriptionsPage() {
     setPrescriberFacility(rx.prescriber_address ?? "");
     setIssueDate(rx.issue_date);
     setExpiryDate(rx.expiry_date);
-    setRefillsAllowed(rx.refills_allowed);
+    setRefillsAllowed(String(rx.refills_allowed));
     setNotes(rx.notes ?? "");
+    setShowAdditionalPrescriber(Boolean(rx.prescriber_license || rx.prescriber_phone || rx.prescriber_address));
     setMedications(
       (rx.medications as any[]).map((m, i) => ({
         ...m,
@@ -453,15 +536,17 @@ export default function PrescriptionsPage() {
     setSelectedCustomer(null);
     setCustomerSearch("");
     setCustomerMatches([]);
-    setPrescriptionNumber(makePrescriptionNumber());
+    setPrescriptionNumber("");
     setPrescriberName("");
     setPrescriberLicense("");
     setPrescriberPhone("");
     setPrescriberFacility("");
     setIssueDate(today());
     setExpiryDate(addDays(30));
-    setRefillsAllowed(0);
+    setRefillsAllowed("0");
     setNotes("");
+    setShowAdditionalPrescriber(false);
+    setFieldErrors({});
     setMedications([
       {
         drug_id: "",
@@ -507,19 +592,53 @@ export default function PrescriptionsPage() {
     });
   };
 
+  const validateForm = (): FormErrors => {
+    const errors: FormErrors = {};
+    if (!selectedCustomer) {
+      errors.customer = "Select a registered customer.";
+    }
+    if (!prescriptionNumber.trim()) {
+      errors.number = "Prescription number is required.";
+    }
+    if (!prescriberName.trim()) {
+      errors.prescriber = "Prescriber name is required.";
+    }
+    if (!issueDate) {
+      errors.issueDate = "Issue date is required.";
+    }
+    if (!expiryDate) {
+      errors.expiryDate = "Expiry date is required.";
+    } else if (issueDate && expiryDate <= issueDate) {
+      errors.expiryDate = "Expiry date must be after the issue date.";
+    } else if (expiryDate < today()) {
+      errors.expiryDate = "Expiry date cannot be in the past.";
+    }
+    const refillError = validateRefillsAllowed(refillsAllowed, refillFloor);
+    if (refillError) errors.refills = refillError;
+
+    medications.forEach((med) => {
+      const prefix = `med-${med._key}`;
+      if (!med.drug_id.trim()) errors[`${prefix}-drug`] = "Select a drug.";
+      if (!med.dosage.trim()) errors[`${prefix}-dosage`] = "Dosage is required.";
+      if (!med.frequency.trim()) errors[`${prefix}-frequency`] = "Frequency is required.";
+      if (!med.duration.trim()) errors[`${prefix}-duration`] = "Duration is required.";
+      if (!Number.isFinite(med.quantity) || med.quantity <= 0) {
+        errors[`${prefix}-quantity`] = "Quantity must be greater than 0.";
+      }
+    });
+    return errors;
+  };
+
   const savePrescription = async () => {
     setCreateError(null);
-    if (!selectedCustomer) {
-      setCreateError("Select a registered customer.");
-      return;
-    }
-    // prescriber_license is NOT required (P2). It was, and this check duplicated
-    // the server schema, so a missing licence blocked the save in two places.
-    if (!prescriptionNumber.trim() || !prescriberName.trim()) {
-      setCreateError("Prescription number and prescriber name are required.");
+    setFieldErrors({});
+    const errors = validateForm();
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
       return;
     }
 
+    const allowed = Number(refillsAllowed);
     const cleanedMedications = medications.map((m) => ({
       drug_id: m.drug_id,
       drug_name: m.drug_name,
@@ -529,102 +648,84 @@ export default function PrescriptionsPage() {
       quantity: m.quantity,
     }));
 
-    if (
-      cleanedMedications.some(
-        (med) =>
-          !med.drug_id.trim() ||
-          !med.drug_name.trim() ||
-          !med.dosage.trim() ||
-          !med.frequency.trim() ||
-          !med.duration.trim() ||
-          med.quantity <= 0
-      )
-    ) {
-      setCreateError("Complete every medication row.");
-      return;
-    }
-
     setCreating(true);
     try {
-      const data = {
-        prescription_number: prescriptionNumber.trim(),
-        customer_id: selectedCustomer.id,
-        branch_id: activeBranchId ?? undefined,
+      const editableData = {
         prescriber_name: prescriberName.trim(),
-        // Normalised here as well as in the envelope writer, so the object the
-        // form hands to writeLocal is already canonical.
         prescriber_license: prescriberLicense.trim() || null,
         prescriber_phone: prescriberPhone.trim() || null,
-        // The prescriber's facility (P2) — see the state declaration.
         prescriber_address: prescriberFacility.trim() || null,
         issue_date: issueDate,
         expiry_date: expiryDate,
         medications: cleanedMedications,
-        refills_allowed: refillsAllowed,
+        refills_allowed: allowed,
         notes: notes.trim() || null,
       };
 
       if (editingId) {
-        const current = items.find((item) => item.id === editingId);
+        const current = editBaseline ?? items.find((item) => item.id === editingId);
+        const used = current
+          ? usedRefills(current.refills_allowed, current.refills_remaining)
+          : 0;
+        const medsChanged = current
+          ? JSON.stringify(current.medications ?? []) !== JSON.stringify(cleanedMedications)
+          : false;
+        const refillsChanged = current ? current.refills_allowed !== allowed : false;
+        if (current && (medsChanged || refillsChanged)) {
+          const proceed = window.confirm(
+            "This prescription already has dispensing history. Changing medications or refill allowance affects future fills. Continue?"
+          );
+          if (!proceed) return;
+        }
+
         let updated: Prescription;
         if (current && isOfflineOrUnreachable()) {
           updated = {
             ...current,
-            ...data,
-            branch_id: data.branch_id ?? current.branch_id,
+            ...editableData,
+            branch_id: current.branch_id,
+            refills_remaining: Math.max(0, allowed - used),
             updated_at: new Date().toISOString(),
           };
           await writeLocal.prescription(updated, "update");
         } else {
           try {
-            updated = await prescriptionsApi.update(editingId, data);
+            updated = await prescriptionsApi.update(editingId, editableData);
           } catch (err) {
             if (!current || !isOfflineError(err)) throw err;
             updated = {
               ...current,
-              ...data,
-              branch_id: data.branch_id ?? current.branch_id,
+              ...editableData,
+              branch_id: current.branch_id,
+              refills_remaining: Math.max(0, allowed - used),
               updated_at: new Date().toISOString(),
             };
             await writeLocal.prescription(updated, "update");
           }
         }
-        setItems((current) =>
-          current.map((item) => (item.id === editingId ? { ...item, ...updated } : item))
+        setItems((currentItems) =>
+          currentItems.map((item) => (item.id === editingId ? { ...item, ...updated } : item))
         );
       } else {
-        const id = crypto.randomUUID();
-        const now = new Date().toISOString();
-        const localPrescriptionData: Omit<Prescription, "sync_status" | "sync_version"> &
-          { id: string } = {
-          ...data,
-          id,
-          branch_id: activeBranchId ?? "",
-          organization_id: user?.organization_id ?? "",
-          diagnosis: null,
-          special_instructions: null,
-          refills_remaining: refillsAllowed,
-          last_refill_date: null,
-          status: "active",
-          verified_by: null,
-          verified_at: null,
-          created_offline_at: now,
-          synced_at: null,
-          created_at: now,
-          updated_at: now,
-        };
-
-        if (isOfflineOrUnreachable()) {
-          await writeLocal.prescription(localPrescriptionData);
-        } else {
-          try {
-            const saved = await prescriptionsApi.create(data as any);
-            await writeLocal.cachePrescriptions([saved]);
-          } catch (err) {
-            if (!isOfflineError(err)) throw err;
-            await writeLocal.prescription(localPrescriptionData);
-          }
-        }
+        await createPrescriptionOfflineFirst(
+          {
+            id: crypto.randomUUID(),
+            organizationId: user?.organization_id ?? "",
+            branchId: activeBranchId ?? "",
+            customerId: selectedCustomer!.id,
+            prescriberName: editableData.prescriber_name,
+            prescriberLicense: editableData.prescriber_license,
+            prescriberPhone: editableData.prescriber_phone,
+            prescriberAddress: editableData.prescriber_address,
+            issueDate: editableData.issue_date,
+            expiryDate: editableData.expiry_date,
+            medications: cleanedMedications,
+            refillsAllowed: allowed,
+            notes: editableData.notes,
+            previewNumber: prescriptionNumber,
+          },
+          { forceOffline: isOfflineOrUnreachable() },
+        );
       }
       resetCreateForm();
       setCreateOpen(false);
@@ -843,14 +944,22 @@ export default function PrescriptionsPage() {
                   <div className="flex items-center justify-between p-3 rounded-lg bg-brand-50 border border-brand-100">
                     <div>
                       <p className="text-sm font-semibold text-brand-800">{selectedCustomer.full_name ?? "Registered customer"}</p>
-                      <p className="text-xs text-brand-600">{selectedCustomer.phone ?? selectedCustomer.email ?? selectedCustomer.id}</p>
+                      <p className="text-xs text-brand-600">
+                        {selectedCustomer.phone || selectedCustomer.email || "No phone or email on file"}
+                      </p>
                     </div>
-                    <button
-                      onClick={() => setSelectedCustomer(null)}
-                      className="text-xs font-semibold text-brand-700 hover:text-red-600"
-                    >
-                      Change
-                    </button>
+                    {!editingId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCustomer(null);
+                          setCustomerSearch("");
+                        }}
+                        className="text-xs font-semibold text-brand-700 hover:text-red-600"
+                      >
+                        Change
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div className="relative">
@@ -860,6 +969,8 @@ export default function PrescriptionsPage() {
                       onChange={(event) => setCustomerSearch(event.target.value)}
                       className={`${inputCls} pl-9`}
                       placeholder="Search registered customer by name, phone, email..."
+                      aria-label="Search registered customer"
+                      aria-invalid={Boolean(fieldErrors.customer)}
                     />
                     {(customerSearching || customerMatches.length > 0) && (
                       <div className="absolute z-10 mt-1 w-full rounded-lg border border-slate-200 bg-white shadow-lg overflow-hidden">
@@ -876,11 +987,14 @@ export default function PrescriptionsPage() {
                               onClick={() => {
                                 setSelectedCustomer(customer);
                                 setCustomerSearch(customer.full_name ?? customer.phone ?? "");
+                                setFieldErrors((prev) => ({ ...prev, customer: "" }));
                               }}
                               className="w-full text-left px-3 py-2 hover:bg-slate-50"
                             >
                               <p className="text-sm font-semibold text-ink">{customer.full_name ?? "Registered customer"}</p>
-                              <p className="text-xs text-slate-400">{customer.phone ?? customer.email ?? customer.id}</p>
+                              <p className="text-xs text-slate-400">
+                                {customer.phone || customer.email || "No phone or email on file"}
+                              </p>
                             </button>
                           ))
                         )}
@@ -888,82 +1002,189 @@ export default function PrescriptionsPage() {
                     )}
                   </div>
                 )}
+                {editingId && (
+                  <p className="mt-1.5 text-xs text-slate-500">Customer cannot be changed on an existing prescription.</p>
+                )}
+                {fieldErrors.customer && (
+                  <p role="alert" className="mt-1.5 text-xs font-medium text-red-600">{fieldErrors.customer}</p>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <FieldLabel htmlFor="rx-number">Prescription number *</FieldLabel>
-                  <input id="rx-number" value={prescriptionNumber} onChange={(e) => setPrescriptionNumber(e.target.value)} className={inputCls} placeholder="e.g. RX-2026-0042" />
-                </div>
-                <div>
-                  <FieldLabel htmlFor="rx-prescriber">Prescriber name *</FieldLabel>
-                  <input id="rx-prescriber" value={prescriberName} onChange={(e) => setPrescriberName(e.target.value)} className={inputCls} placeholder="e.g. Dr. Ama Boateng" />
-                </div>
-                <div>
-                  <FieldLabel htmlFor="rx-license">License number (optional)</FieldLabel>
-                  <input id="rx-license" value={prescriberLicense} onChange={(e) => setPrescriberLicense(e.target.value)} className={inputCls} placeholder="e.g. MED-12345" />
-                </div>
-                <div>
-                  <FieldLabel htmlFor="rx-phone">Prescriber phone (optional)</FieldLabel>
-                  <input id="rx-phone" value={prescriberPhone} onChange={(e) => setPrescriberPhone(e.target.value)} className={inputCls} placeholder="e.g. 024 555 1234" />
-                </div>
-                {/* The prescriber's place of work, NOT our dispensing branch.
-                    In this codebase "facility" already means the latter (see the
-                    comment on prescriptions.branch_id), so the label is explicit
-                    to avoid a clerk recording the wrong thing. */}
-                <div className="col-span-2">
-                  <FieldLabel htmlFor="rx-facility">Prescriber&apos;s facility (optional)</FieldLabel>
                   <input
-                    id="rx-facility"
-                    value={prescriberFacility}
-                    onChange={(e) => setPrescriberFacility(e.target.value)}
-                    className={inputCls}
-                    placeholder="Hospital or clinic the prescriber works at, e.g. Korle Bu Teaching Hospital"
+                    id="rx-number"
+                    value={prescriptionNumber}
+                    readOnly
+                    aria-readonly="true"
+                    aria-describedby="rx-number-help"
+                    aria-invalid={Boolean(fieldErrors.number)}
+                    className={`${inputCls} bg-slate-50 font-mono text-slate-600`}
+                    placeholder="Generating..."
                   />
+                  <p id="rx-number-help" className="mt-1 text-xs text-slate-500">
+                    {editingId
+                      ? "Assigned at creation and cannot be changed."
+                      : "Generated automatically when saved and cannot be changed."}
+                  </p>
+                  {fieldErrors.number && (
+                    <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors.number}</p>
+                  )}
                 </div>
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <FieldLabel htmlFor="rx-prescriber">Prescriber name *</FieldLabel>
+                    {user?.full_name && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPrescriberName(user.full_name ?? "");
+                          setFieldErrors((prev) => ({ ...prev, prescriber: "" }));
+                        }}
+                        className="text-xs font-semibold text-brand-700 hover:text-brand-800"
+                      >
+                        Use my name
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="rx-prescriber"
+                    value={prescriberName}
+                    onChange={(e) => setPrescriberName(e.target.value)}
+                    className={inputCls}
+                    placeholder="e.g. Dr. Ama Boateng"
+                    aria-invalid={Boolean(fieldErrors.prescriber)}
+                  />
+                  {fieldErrors.prescriber && (
+                    <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors.prescriber}</p>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 bg-slate-50/60">
+                <button
+                  type="button"
+                  aria-expanded={showAdditionalPrescriber}
+                  onClick={() => setShowAdditionalPrescriber((value) => !value)}
+                  className="w-full px-3 py-2.5 flex items-center justify-between text-left text-sm font-semibold text-slate-700"
+                >
+                  <span>Additional prescriber details</span>
+                  <span className="text-xs font-normal text-slate-500">
+                    {showAdditionalPrescriber ? "Hide" : "Show"}
+                  </span>
+                </button>
+                {showAdditionalPrescriber && (
+                  <div className="px-3 pb-3 grid grid-cols-2 gap-3">
+                    <div>
+                      <FieldLabel htmlFor="rx-license">License number (optional)</FieldLabel>
+                      <input id="rx-license" value={prescriberLicense} onChange={(e) => setPrescriberLicense(e.target.value)} className={inputCls} placeholder="e.g. MED-12345" />
+                    </div>
+                    <div>
+                      <FieldLabel htmlFor="rx-phone">Prescriber phone (optional)</FieldLabel>
+                      <input id="rx-phone" value={prescriberPhone} onChange={(e) => setPrescriberPhone(e.target.value)} className={inputCls} placeholder="e.g. 024 555 1234" />
+                    </div>
+                    {/* The prescriber's place of work, NOT our dispensing branch. */}
+                    <div className="col-span-2">
+                      <FieldLabel htmlFor="rx-facility">Prescriber&apos;s facility (optional)</FieldLabel>
+                      <input
+                        id="rx-facility"
+                        value={prescriberFacility}
+                        onChange={(e) => setPrescriberFacility(e.target.value)}
+                        className={inputCls}
+                        placeholder="Hospital or clinic the prescriber works at, e.g. Korle Bu Teaching Hospital"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
                 <div>
                   <FieldLabel htmlFor="rx-issue">Issue date *</FieldLabel>
-                  <input id="rx-issue" type="date" value={issueDate} onChange={(e) => setIssueDate(e.target.value)} className={inputCls} />
+                  <input
+                    id="rx-issue"
+                    type="date"
+                    value={issueDate}
+                    onChange={(e) => setIssueDate(e.target.value)}
+                    className={inputCls}
+                    aria-invalid={Boolean(fieldErrors.issueDate)}
+                  />
+                  {fieldErrors.issueDate && (
+                    <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors.issueDate}</p>
+                  )}
                 </div>
                 <div>
                   <FieldLabel htmlFor="rx-expiry">Expiry date *</FieldLabel>
-                  <input id="rx-expiry" type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} className={inputCls} />
+                  <input
+                    id="rx-expiry"
+                    type="date"
+                    value={expiryDate}
+                    onChange={(e) => setExpiryDate(e.target.value)}
+                    className={inputCls}
+                    aria-invalid={Boolean(fieldErrors.expiryDate)}
+                  />
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs text-slate-500">Set from issue date:</span>
+                    {EXPIRY_PRESETS.map((days) => (
+                      <button
+                        key={days}
+                        type="button"
+                        onClick={() => {
+                          setExpiryDate(addDaysTo(issueDate, days));
+                          setFieldErrors((prev) => ({ ...prev, expiryDate: "" }));
+                        }}
+                        className="px-2 py-1 rounded-md border border-slate-200 bg-white text-xs font-semibold text-slate-600 hover:border-brand-300 hover:text-brand-700"
+                      >
+                        {days} days
+                      </button>
+                    ))}
+                  </div>
+                  {fieldErrors.expiryDate && (
+                    <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors.expiryDate}</p>
+                  )}
                 </div>
               </div>
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <p className="text-[11px] font-bold text-slate-400 uppercase tracking-widest">Medications</p>
-                  <button onClick={addMedication} className="inline-flex items-center gap-1 text-xs font-semibold text-brand-700">
+                  <button type="button" onClick={addMedication} className="inline-flex items-center gap-1 text-xs font-semibold text-brand-700">
                     <Plus className="w-3.5 h-3.5" />
                     Add medication
                   </button>
                 </div>
                 {medications.map((med) => (
                   <div key={med._key} className="p-3 rounded-lg border border-slate-200 bg-slate-50 space-y-2">
-                    <div className="grid grid-cols-[1fr_1fr_84px_32px] gap-2">
+                    <div className="grid grid-cols-[1fr_1fr_84px_32px] gap-2 items-start">
                       {/* Drug Search/Select */}
                       <div className="relative col-span-2">
-                        <div className="flex items-center gap-2">
+                        <FieldLabel htmlFor={`rx-med-${med._key}-drug`}>Drug *</FieldLabel>
+                        <div className="relative">
                           <Search className="absolute left-3 top-2.5 w-4 h-4 text-slate-400 pointer-events-none" />
                           <input
+                            id={`rx-med-${med._key}-drug`}
                             value={drugSearches[med._key] || ""}
                             onChange={(e) => {
                               setDrugSearches((prev) => ({ ...prev, [med._key]: e.target.value }));
                             }}
                             placeholder={med.drug_id ? `Selected: ${med.drug_name}` : "Search drug by name or SKU *"}
-                            className={`${inputCls} pl-9 flex-1`}
+                            className={`${inputCls} pl-9`}
+                            aria-invalid={Boolean(fieldErrors[`med-${med._key}-drug`])}
                           />
                           {med.drug_id && (
                             <button
                               type="button"
                               onClick={() => updateMedication(med._key, { drug_id: "", drug_name: "" })}
-                              className="px-2 py-1 text-xs font-semibold text-slate-600 hover:text-red-600"
+                              className="absolute right-2 top-2 px-2 py-1 text-xs font-semibold text-slate-600 hover:text-red-600"
                             >
                               Clear
                             </button>
                           )}
                         </div>
+                        {fieldErrors[`med-${med._key}-drug`] && (
+                          <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors[`med-${med._key}-drug`]}</p>
+                        )}
                         {(drugSearching[med._key] || (drugMatches[med._key]?.length ?? 0) > 0) && !med.drug_id && (
                           <div className="absolute z-20 mt-1 w-full rounded-lg border border-slate-200 bg-white shadow-lg overflow-hidden">
                             {drugSearching[med._key] ? (
@@ -979,6 +1200,7 @@ export default function PrescriptionsPage() {
                                   onClick={() => {
                                     updateMedication(med._key, { drug_id: drug.id, drug_name: drug.name });
                                     setDrugSearches((prev) => ({ ...prev, [med._key]: "" }));
+                                    setFieldErrors((prev) => ({ ...prev, [`med-${med._key}-drug`]: "" }));
                                   }}
                                   className="w-full text-left px-3 py-2 hover:bg-slate-50 border-b border-slate-100 last:border-0"
                                 >
@@ -992,50 +1214,125 @@ export default function PrescriptionsPage() {
                           </div>
                         )}
                       </div>
-                      <input
-                        type="number"
-                        min={1}
-                        value={med.quantity}
-                        onChange={(e) => updateMedication(med._key, { quantity: Math.max(1, Number(e.target.value) || 1) })}
-                        className={inputCls}
-                      />
+                      <div>
+                        <FieldLabel htmlFor={`rx-med-${med._key}-quantity`}>Quantity *</FieldLabel>
+                        <input
+                          id={`rx-med-${med._key}-quantity`}
+                          type="number"
+                          min={1}
+                          value={med.quantity}
+                          onChange={(e) => updateMedication(med._key, { quantity: Math.max(1, Number(e.target.value) || 1) })}
+                          className={inputCls}
+                          aria-invalid={Boolean(fieldErrors[`med-${med._key}-quantity`])}
+                        />
+                        {fieldErrors[`med-${med._key}-quantity`] && (
+                          <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors[`med-${med._key}-quantity`]}</p>
+                        )}
+                      </div>
                       <button
+                        type="button"
                         onClick={() => removeMedication(med._key)}
-                        className="rounded-lg border border-slate-200 bg-white text-slate-400 hover:text-red-600"
+                        aria-label={`Remove ${med.drug_name || "medication"}`}
+                        className="mt-5 rounded-lg border border-slate-200 bg-white text-slate-400 hover:text-red-600 h-10"
                       >
                         <Trash2 className="w-4 h-4 mx-auto" />
                       </button>
                     </div>
                     <div className="grid grid-cols-3 gap-2">
-                      <input value={med.dosage} onChange={(e) => updateMedication(med._key, { dosage: e.target.value })} className={inputCls} placeholder="Dosage *" />
-                      <input value={med.frequency} onChange={(e) => updateMedication(med._key, { frequency: e.target.value })} className={inputCls} placeholder="Frequency *" />
-                      <input value={med.duration} onChange={(e) => updateMedication(med._key, { duration: e.target.value })} className={inputCls} placeholder="Duration *" />
+                      <div>
+                        <FieldLabel htmlFor={`rx-med-${med._key}-dosage`}>Dosage *</FieldLabel>
+                        <input
+                          id={`rx-med-${med._key}-dosage`}
+                          value={med.dosage}
+                          onChange={(e) => updateMedication(med._key, { dosage: e.target.value })}
+                          className={inputCls}
+                          placeholder="e.g. 500mg"
+                          aria-invalid={Boolean(fieldErrors[`med-${med._key}-dosage`])}
+                        />
+                        {fieldErrors[`med-${med._key}-dosage`] && (
+                          <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors[`med-${med._key}-dosage`]}</p>
+                        )}
+                      </div>
+                      <div>
+                        <FieldLabel htmlFor={`rx-med-${med._key}-frequency`}>Frequency *</FieldLabel>
+                        <input
+                          id={`rx-med-${med._key}-frequency`}
+                          value={med.frequency}
+                          onChange={(e) => updateMedication(med._key, { frequency: e.target.value })}
+                          className={inputCls}
+                          placeholder="e.g. twice daily"
+                          aria-invalid={Boolean(fieldErrors[`med-${med._key}-frequency`])}
+                        />
+                        {fieldErrors[`med-${med._key}-frequency`] && (
+                          <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors[`med-${med._key}-frequency`]}</p>
+                        )}
+                      </div>
+                      <div>
+                        <FieldLabel htmlFor={`rx-med-${med._key}-duration`}>Duration *</FieldLabel>
+                        <input
+                          id={`rx-med-${med._key}-duration`}
+                          value={med.duration}
+                          onChange={(e) => updateMedication(med._key, { duration: e.target.value })}
+                          className={inputCls}
+                          placeholder="e.g. 7 days"
+                          aria-invalid={Boolean(fieldErrors[`med-${med._key}-duration`])}
+                        />
+                        {fieldErrors[`med-${med._key}-duration`] && (
+                          <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors[`med-${med._key}-duration`]}</p>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))}
               </div>
 
-              <div className="grid grid-cols-[1fr_140px] gap-3">
-                <div>
-                  <FieldLabel htmlFor="rx-notes">Notes (optional)</FieldLabel>
-                  <input id="rx-notes" value={notes} onChange={(e) => setNotes(e.target.value)} className={inputCls} placeholder="Anything the pharmacist should know" />
-                </div>
-                {/* This was the bare "0" beside Notes, labelled only by a hover
-                    `title`. It is the DENOMINATOR of the Refills column, so a
-                    mis-entry is invisible until someone reads the list. */}
-                <div>
-                  <FieldLabel htmlFor="rx-refills">Refills allowed (0–10)</FieldLabel>
-                  <input
-                    id="rx-refills"
-                    type="number"
-                    min={0}
-                    max={10}
-                    value={refillsAllowed}
-                    onChange={(e) => setRefillsAllowed(Math.max(0, Math.min(10, Number(e.target.value) || 0)))}
-                    className={inputCls}
-                  />
-                </div>
+              <div>
+                <FieldLabel htmlFor="rx-notes">Notes (optional)</FieldLabel>
+                <input id="rx-notes" value={notes} onChange={(e) => setNotes(e.target.value)} className={inputCls} placeholder="Anything the pharmacist should know" />
               </div>
+
+              <div className="p-3 rounded-lg border border-slate-200 bg-slate-50/60 space-y-2">
+                <p className="text-[11px] font-bold text-slate-400 uppercase tracking-widest">Refill allowance</p>
+                <div className="grid grid-cols-[140px_1fr] gap-3 items-start">
+                  <div>
+                    <FieldLabel htmlFor="rx-refills">Refills allowed (0–10)</FieldLabel>
+                    <input
+                      id="rx-refills"
+                      type="number"
+                      min={refillFloor}
+                      max={10}
+                      step={1}
+                      value={refillsAllowed}
+                      onChange={(e) => setRefillsAllowed(e.target.value)}
+                      className={inputCls}
+                      aria-invalid={Boolean(fieldErrors.refills)}
+                    />
+                  </div>
+                  <div className="pt-5 text-xs text-slate-600 space-y-1">
+                    <p>0 = initial fill only. A refill is an additional supply after the first fill.</p>
+                    <p className="font-semibold text-slate-700">
+                      {describeRefillAllowance(Number.isFinite(refillPreview) ? refillPreview : 0)}
+                    </p>
+                  </div>
+                </div>
+                {refillFloor > 0 && (
+                  <p className="text-xs text-slate-500">
+                    At least {refillFloor} refill{refillFloor === 1 ? "" : "s"} already used; allowance cannot go below that.
+                  </p>
+                )}
+                {fieldErrors.refills && (
+                  <p role="alert" className="text-xs font-medium text-red-600">{fieldErrors.refills}</p>
+                )}
+              </div>
+
+              {editingId && editBaseline && (editBaseline.dispensed_count ?? 0) > 0 && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                  <span>
+                    {editBaseline.dispensed_count} sale(s) already dispensed. Changing medications or refill allowance affects future fills.
+                  </span>
+                </div>
+              )}
 
               {createError && (
                 <div className="p-3 rounded-lg bg-red-50 border border-red-100 text-sm text-red-700 flex items-center gap-2">

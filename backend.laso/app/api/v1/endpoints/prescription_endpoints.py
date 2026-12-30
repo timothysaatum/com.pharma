@@ -14,6 +14,7 @@ Features:
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, and_, or_, text, bindparam, false, func
+from sqlalchemy.exc import IntegrityError
 from typing import Dict, Optional, List
 from datetime import date, datetime, timezone
 import uuid
@@ -60,6 +61,10 @@ class MedicationItem(BaseModel):
 
 class PrescriptionCreate(BaseModel):
     """Create a new prescription"""
+    id: Optional[uuid.UUID] = Field(
+        None,
+        description="Optional client-generated UUID so offline-created rows keep the same id once synced",
+    )
     prescription_number: str = Field(
         ...,
         description="Unique prescription number from prescriber"
@@ -267,10 +272,10 @@ async def create_prescription(
     ```
     """
     # Validate dates
-    if prescription_data.issue_date > prescription_data.expiry_date:
+    if prescription_data.issue_date >= prescription_data.expiry_date:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Issue date cannot be after expiry date"
+            detail="Expiry date must be after issue date"
         )
     
     if prescription_data.expiry_date < date.today():
@@ -330,7 +335,7 @@ async def create_prescription(
     medications_list = [m.model_dump() for m in prescription_data.medications]
     
     prescription = Prescription(
-        id=uuid.uuid4(),
+        id=prescription_data.id or uuid.uuid4(),
         organization_id=current_user.organization_id,
         branch_id=branch_id,
         prescription_number=prescription_data.prescription_number,
@@ -355,7 +360,14 @@ async def create_prescription(
     )
     
     db.add(prescription)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Prescription number '{prescription_data.prescription_number}' already exists",
+        )
     await db.refresh(prescription)
     
     return PrescriptionResponse(
@@ -875,10 +887,10 @@ async def update_prescription(
     issue_date = update_data.issue_date or prescription.issue_date
     expiry_date = update_data.expiry_date or prescription.expiry_date
     
-    if issue_date > expiry_date:
+    if issue_date >= expiry_date:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Issue date cannot be after expiry date"
+            detail="Expiry date must be after issue date"
         )
     
     if expiry_date < date.today():
@@ -919,6 +931,14 @@ async def update_prescription(
     # Update refills — adjust remaining proportionally (used = allowed - remaining stays constant)
     if update_data.refills_allowed is not None:
         used = prescription.refills_allowed - prescription.refills_remaining
+        if update_data.refills_allowed < used:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Cannot set refills allowed to {update_data.refills_allowed}; "
+                    f"{used} refill(s) already used"
+                ),
+            )
         prescription.refills_allowed = update_data.refills_allowed
         prescription.refills_remaining = max(0, update_data.refills_allowed - used)
     

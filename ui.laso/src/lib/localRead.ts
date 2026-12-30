@@ -1496,4 +1496,13 @@ async searchPrescriptions(
     if (!rows.length) return null;
     return toPrescription(rows[0]);
   },
+
+  async getCustomerById(id: string): Promise<any | null> {
+    const db = await getDb();
+    const rows = await db.select<Record<string, unknown>[]>(
+      `SELECT * FROM customers WHERE id = $1 AND is_deleted = 0 LIMIT 1`,
+      [id],
+    );
+    return rows[0] ?? null;
+  },
 };

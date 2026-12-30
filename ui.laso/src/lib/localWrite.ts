@@ -15,7 +15,8 @@
  * The sync engine picks up outbox events on the next online cycle.
  */
 
-import { getDb, appendToOutbox, getOutboxTailHash, getVersionVector, bumpVector } from "@/lib/localDb";
+import { getDb, getDeviceId, executeStatements, appendToOutbox, getOutboxTailHash, getVersionVector, bumpVector, type Database, type DbTransactionStatement } from "@/lib/localDb";
+import { deriveDeviceCode, formatPrescriptionNumber, prescriptionSequenceStatement, readPrescriptionSequence, resolveBranchCode } from "@/lib/prescriptionNumber";
 import { refreshSellableQuantity } from "@/lib/sellableQty";
 import { generateUlid, computeHashSelf, GENESIS_HASH } from "@/lib/eventEnvelope";
 import type { OutboxEvent, VectorClock } from "@/lib/localDb";
@@ -806,12 +807,12 @@ export function nextSyncVersion(
 
 
 
-/** SQLite-only upsert — no sync_queue entry. Use for event-sourced tables. */
-async function upsertLocal<T extends Record<string, unknown>>(
+async function buildUpsertStatement<T extends Record<string, unknown>>(
     table: string,
     record: T,
-): Promise<void> {
-    const db = await getDb();
+    database?: Database,
+): Promise<DbTransactionStatement | null> {
+    const db = database ?? (await getDb());
     const tableInfo = await db.select<{ name: string }[]>(`PRAGMA table_info(${table})`).catch(() => []);
     const validCols = tableInfo.length > 0 ? new Set(tableInfo.map((c) => c.name)) : null;
     const now = new Date().toISOString();
@@ -825,7 +826,7 @@ async function upsertLocal<T extends Record<string, unknown>>(
 
     const rawCols = Object.keys(payload);
     const cols = validCols ? rawCols.filter((c) => validCols.has(c)) : rawCols;
-    if (cols.length === 0 || !cols.includes("id")) return;
+    if (cols.length === 0 || !cols.includes("id")) return null;
 
     const vals = cols.map((c) => {
         const v = (payload as Record<string, unknown>)[c];
@@ -839,12 +840,38 @@ async function upsertLocal<T extends Record<string, unknown>>(
         .map((c) => `${c} = excluded.${c}`)
         .join(", ");
 
-    await db.execute(
-        `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})
-         ON CONFLICT(id) DO UPDATE SET ${updates}`,
-        vals
-    );
+    return {
+        sql: `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})
+              ON CONFLICT(id) DO UPDATE SET ${updates}`,
+        values: vals,
+    };
 }
+
+/** SQLite-only upsert — no sync_queue entry. Use for event-sourced tables. */
+async function upsertLocal<T extends Record<string, unknown>>(
+    table: string,
+    record: T,
+): Promise<void> {
+    const db = await getDb();
+    const statement = await buildUpsertStatement(table, record, db);
+    if (!statement) return;
+    await db.execute(statement.sql, statement.values);
+}
+
+export interface PrescriptionWriteOptions {
+    allocateNumber?: {
+        branchId?: string;
+        branchCode?: string;
+    };
+    enqueueOutbox?: boolean;
+}
+
+export type PrescriptionWriteResult = Omit<Prescription, "sync_status" | "sync_version"> & {
+    id: string;
+    event_id?: string;
+};
+
+let _prescriptionWriteLock: Promise<void> = Promise.resolve();
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUBLIC API
@@ -1183,27 +1210,83 @@ export const writeLocal = {
 
     prescription: async (
         prescription: Omit<Prescription, "sync_status" | "sync_version"> & { id: string },
-        operation: "create" | "update" = "create"
-    ): Promise<void> => {
+        operation: "create" | "update" = "create",
+        options: PrescriptionWriteOptions = {},
+    ): Promise<PrescriptionWriteResult> => {
         const now = new Date().toISOString();
         const dependencies = await resolvePrescriptionDependencies(prescription, operation);
-        const payload = pickColumns(
-            {
-                ...prescription,
-                medications: JSON.stringify(prescription.medications ?? []),
-                refills_remaining: prescription.refills_remaining ?? prescription.refills_allowed ?? 0,
-                status: prescription.status ?? "active",
-                updated_at: prescription.updated_at ?? now,
-                created_at: prescription.created_at ?? now,
-            } as Record<string, unknown>,
-            PRESCRIPTION_COLUMNS
-        );
+        const buildPayload = (candidate: typeof prescription) =>
+            pickColumns(
+                {
+                    ...candidate,
+                    medications: JSON.stringify(candidate.medications ?? []),
+                    refills_remaining: candidate.refills_remaining ?? candidate.refills_allowed ?? 0,
+                    status: candidate.status ?? "active",
+                    updated_at: candidate.updated_at ?? now,
+                    created_at: candidate.created_at ?? now,
+                } as Record<string, unknown>,
+                PRESCRIPTION_COLUMNS
+            );
 
-        await upsertLocal("prescriptions", payload);
+        let actual: typeof prescription = prescription;
 
-        await appendOutboxEvent((hashPrev) =>
-            buildPrescriptionEnvelope(prescription, operation, now, hashPrev, dependencies)
-        );
+        if (operation === "create" && options.allocateNumber) {
+            const run = _prescriptionWriteLock.then(async () => {
+                const db = await getDb();
+                const branchId = options.allocateNumber?.branchId || prescription.branch_id;
+                if (!branchId) {
+                    throw new Error("A branch is required to allocate a prescription number.");
+                }
+                const [branchCode, deviceId] = await Promise.all([
+                    resolveBranchCode(branchId, options.allocateNumber?.branchCode),
+                    getDeviceId(),
+                ]);
+                const current = await readPrescriptionSequence(db);
+                const next = current + 1;
+                const number = formatPrescriptionNumber(
+                    branchCode,
+                    deriveDeviceCode(deviceId),
+                    next,
+                );
+                actual = { ...prescription, prescription_number: number };
+                const statement = await buildUpsertStatement(
+                    "prescriptions",
+                    buildPayload(actual),
+                    db,
+                );
+                if (!statement) {
+                    throw new Error("Could not build the local prescription insert.");
+                }
+                await executeStatements(db, [
+                    prescriptionSequenceStatement(next),
+                    statement,
+                ]);
+            });
+            _prescriptionWriteLock = run.then(() => undefined, () => undefined);
+            await run;
+        } else {
+            await upsertLocal("prescriptions", buildPayload(actual));
+        }
+
+        let eventId: string | undefined;
+        if (options.enqueueOutbox !== false) {
+            await appendOutboxEvent(async (hashPrev) => {
+                const envelope = await buildPrescriptionEnvelope(
+                    actual,
+                    operation,
+                    now,
+                    hashPrev,
+                    dependencies,
+                );
+                eventId = envelope.event_id;
+                return envelope;
+            });
+        }
+
+        return {
+            ...(actual as PrescriptionWriteResult),
+            ...(eventId ? { event_id: eventId } : {}),
+        };
     },
 
     /**

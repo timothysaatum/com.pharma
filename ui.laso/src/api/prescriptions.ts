@@ -16,6 +16,7 @@ export interface PrescriptionSearchItem {
 }
 
 export interface PrescriptionCreate {
+    id?: string;
     prescription_number: string;
     customer_id: string;
     branch_id?: string;
