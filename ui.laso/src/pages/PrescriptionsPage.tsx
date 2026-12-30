@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FieldLabel } from "@/components/ui";
 import {
   AlertTriangle, CheckCircle2, Clock, Edit2, FileText, Loader2,
@@ -77,6 +77,41 @@ function addDaysTo(dateValue: string, days: number): string {
 const EXPIRY_PRESETS = [7, 14, 30, 60, 90];
 
 type FormErrors = Record<string, string>;
+
+type SelectedDrugDetails = {
+  name: string;
+  sku: string | null;
+  strength: string | null;
+  dosage_form: string | null;
+};
+
+function toSelectedDrugDetails(drug: Drug): SelectedDrugDetails {
+  return {
+    name: drug.name,
+    sku: drug.sku ?? null,
+    strength: drug.strength ?? null,
+    dosage_form: drug.dosage_form ?? null,
+  };
+}
+
+async function loadLocalDrugDetails(drugId: string): Promise<SelectedDrugDetails | null> {
+  const lookup = (localRead as { getDrugById?: (id: string) => Promise<Drug | null> }).getDrugById;
+  if (typeof lookup === "function") {
+    try {
+      const local = await lookup(drugId);
+      if (local) return toSelectedDrugDetails(local);
+    } catch {
+      // Fall through to the online lookup when available.
+    }
+  }
+  if (!navigator.onLine || isBackendKnownUnreachable()) return null;
+  try {
+    const remote = await drugApi.getById(drugId);
+    return remote ? toSelectedDrugDetails(remote) : null;
+  } catch {
+    return null;
+  }
+}
 
 function customerName(customer: { first_name?: string | null; last_name?: string | null; full_name?: string | null }): string {
   const fromParts = `${customer.first_name ?? ""} ${customer.last_name ?? ""}`.trim();
@@ -189,6 +224,9 @@ export default function PrescriptionsPage() {
   const [drugSearches, setDrugSearches] = useState<Record<string, string>>({});
   const [drugMatches, setDrugMatches] = useState<Record<string, Drug[]>>({});
   const [drugSearching, setDrugSearching] = useState<Record<string, boolean>>({});
+  const [selectedDrugDetails, setSelectedDrugDetails] = useState<Record<string, SelectedDrugDetails | null>>({});
+  const [focusDrugKey, setFocusDrugKey] = useState<string | null>(null);
+  const drugInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const query = useMemo(
     () => ({
@@ -231,8 +269,9 @@ export default function PrescriptionsPage() {
     if (!navigator.onLine || isBackendKnownUnreachable()) {
       const lookup = (localRead as { getCustomerById?: (id: string) => Promise<unknown> }).getCustomerById;
       if (typeof lookup !== "function") return;
-      void lookup(customerId)
-        .then((raw) => {
+      void (async () => {
+        try {
+          const raw = await lookup(customerId);
           const customer = raw as { first_name?: string; last_name?: string; phone?: string | null; email?: string | null } | null;
           if (!customer) return;
           setSelectedCustomer((prev) => prev && prev.id === customerId
@@ -243,24 +282,29 @@ export default function PrescriptionsPage() {
                 email: customer.email ?? null,
               }
             : prev);
-        })
-        .catch(() => {});
+        } catch {
+          // Fall back to the name already captured from the prescription.
+        }
+      })();
       return;
     }
     if (typeof customersApi.getById !== "function") return;
-    void customersApi.getById(customerId)
-      .then((customer) => {
+    void (async () => {
+      try {
+        const customer = await customersApi.getById(customerId);
         if (!customer) return;
         setSelectedCustomer((prev) => prev && prev.id === customerId
           ? {
               ...prev,
               full_name: customerName(customer) || prev.full_name,
-              phone: customer.phone ?? null,
-              email: customer.email ?? null,
+              phone: (customer as { phone?: string | null }).phone ?? null,
+              email: (customer as { email?: string | null }).email ?? null,
             }
           : prev);
-      })
-      .catch(() => {});
+      } catch {
+        // Fall back to the name already captured from the prescription.
+      }
+    })();
   }, [createOpen, editingId, selectedCustomer]);
 
   const load = useCallback(async () => {
@@ -399,6 +443,11 @@ export default function PrescriptionsPage() {
     setRefillsAllowed(String(rx.refills_allowed));
     setNotes(rx.notes ?? "");
     setShowAdditionalPrescriber(Boolean(rx.prescriber_license || rx.prescriber_phone || rx.prescriber_address));
+    setDrugSearches({});
+    setDrugMatches({});
+    setDrugSearching({});
+    setSelectedDrugDetails({});
+    setFocusDrugKey(null);
     setMedications(
       (rx.medications as any[]).map((m, i) => ({
         ...m,
@@ -531,6 +580,37 @@ export default function PrescriptionsPage() {
     };
   }, [createOpen, drugSearchesKey]);
 
+  useEffect(() => {
+    if (!createOpen) return;
+    const pending = medications.filter(
+      (med) => med.drug_id && !(med._key in selectedDrugDetails),
+    );
+    if (pending.length === 0) return;
+    let cancelled = false;
+    pending.forEach((med) => {
+      const key = med._key;
+      const drugId = med.drug_id;
+      void loadLocalDrugDetails(drugId).then((details) => {
+        if (cancelled) return;
+        setSelectedDrugDetails((prev) => (
+          key in prev ? prev : { ...prev, [key]: details }
+        ));
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [createOpen, medications, selectedDrugDetails]);
+
+  useEffect(() => {
+    if (!focusDrugKey) return;
+    const input = drugInputRefs.current[focusDrugKey];
+    if (input) {
+      input.focus();
+      setFocusDrugKey(null);
+    }
+  }, [focusDrugKey, medications]);
+
   const resetCreateForm = () => {
     setEditingId(null);
     setSelectedCustomer(null);
@@ -561,6 +641,8 @@ export default function PrescriptionsPage() {
     setDrugSearches({});
     setDrugMatches({});
     setDrugSearching({});
+    setSelectedDrugDetails({});
+    setFocusDrugKey(null);
     setCreateError(null);
   };
 
@@ -586,6 +668,12 @@ export default function PrescriptionsPage() {
       return updated;
     });
     setDrugMatches((prev) => {
+      const updated = { ...prev };
+      delete updated[key];
+      return updated;
+    });
+    setSelectedDrugDetails((prev) => {
+      if (!(key in prev)) return prev;
       const updated = { ...prev };
       delete updated[key];
       return updated;
@@ -1154,34 +1242,101 @@ export default function PrescriptionsPage() {
                     Add medication
                   </button>
                 </div>
-                {medications.map((med) => (
+                {medications.map((med, medIndex) => {
+                  const details = selectedDrugDetails[med._key] ?? null;
+                  const displayName =
+                    details?.name ||
+                    (med.drug_name && med.drug_name !== med.drug_id ? med.drug_name : "") ||
+                    "Selected drug";
+                  const metaParts: string[] = [];
+                  if (details?.sku) metaParts.push(`SKU: ${details.sku}`);
+                  const strengthForm = [details?.strength, details?.dosage_form]
+                    .filter((value): value is string => Boolean(value))
+                    .join(" · ");
+                  if (strengthForm) metaParts.push(strengthForm);
+                  const dispensedCount = editBaseline?.dispensed_count ?? 0;
+                  const originalDrugId = editingId && editBaseline
+                    ? editBaseline.medications?.[medIndex]?.drug_id
+                    : undefined;
+                  const drugChanged = Boolean(
+                    editingId && med.drug_id && originalDrugId !== med.drug_id,
+                  );
+
+                  return (
                   <div key={med._key} className="p-3 rounded-lg border border-slate-200 bg-slate-50 space-y-2">
                     <div className="grid grid-cols-[1fr_1fr_84px_32px] gap-2 items-start">
                       {/* Drug Search/Select */}
                       <div className="relative col-span-2">
                         <FieldLabel htmlFor={`rx-med-${med._key}-drug`}>Drug *</FieldLabel>
+                        {med.drug_id ? (
+                          <>
+                            <div
+                              role="group"
+                              aria-label={`Selected drug ${displayName}`}
+                              tabIndex={0}
+                              className="flex items-center justify-between gap-3 min-h-10 px-3 py-2 rounded-lg border border-emerald-300 bg-white text-ink shadow-sm focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                            >
+                              <div className="flex items-start gap-2 min-w-0">
+                                <CheckCircle2
+                                  className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5"
+                                  aria-hidden="true"
+                                />
+                                <div className="min-w-0">
+                                  <p className="text-sm font-semibold text-ink truncate">{displayName}</p>
+                                  {metaParts.length > 0 && (
+                                    <p className="text-xs text-slate-600 mt-0.5 break-words">
+                                      {metaParts.join(" • ")}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                aria-label={`Change drug ${displayName}`}
+                                onClick={() => {
+                                  updateMedication(med._key, { drug_id: "", drug_name: "" });
+                                  setSelectedDrugDetails((prev) => {
+                                    if (!(med._key in prev)) return prev;
+                                    const updated = { ...prev };
+                                    delete updated[med._key];
+                                    return updated;
+                                  });
+                                  setDrugSearches((prev) => ({ ...prev, [med._key]: "" }));
+                                  setDrugMatches((prev) => ({ ...prev, [med._key]: [] }));
+                                  setFieldErrors((prev) => ({ ...prev, [`med-${med._key}-drug`]: "" }));
+                                  setFocusDrugKey(med._key);
+                                }}
+                                className="flex-shrink-0 px-3 py-1.5 rounded-md border border-brand-200 bg-brand-50 text-xs font-semibold text-brand-700 hover:bg-brand-100 focus:outline-none focus:ring-2 focus:ring-brand-500/30"
+                              >
+                                Change
+                              </button>
+                            </div>
+                            {drugChanged && dispensedCount > 0 && (
+                              <p className="mt-1.5 text-xs text-amber-700">
+                                This prescription has {dispensedCount} {dispensedCount === 1 ? "sale" : "sales"}; changing the drug affects future fills only
+                              </p>
+                            )}
+                          </>
+                        ) : (
+                        <>
                         <div className="relative">
                           <Search className="absolute left-3 top-2.5 w-4 h-4 text-slate-400 pointer-events-none" />
                           <input
                             id={`rx-med-${med._key}-drug`}
+                            ref={(el) => {
+                              drugInputRefs.current[med._key] = el;
+                            }}
                             value={drugSearches[med._key] || ""}
                             onChange={(e) => {
                               setDrugSearches((prev) => ({ ...prev, [med._key]: e.target.value }));
                             }}
-                            placeholder={med.drug_id ? `Selected: ${med.drug_name}` : "Search drug by name or SKU *"}
+                            placeholder="Search drug by name or SKU"
                             className={`${inputCls} pl-9`}
                             aria-invalid={Boolean(fieldErrors[`med-${med._key}-drug`])}
                           />
-                          {med.drug_id && (
-                            <button
-                              type="button"
-                              onClick={() => updateMedication(med._key, { drug_id: "", drug_name: "" })}
-                              className="absolute right-2 top-2 px-2 py-1 text-xs font-semibold text-slate-600 hover:text-red-600"
-                            >
-                              Clear
-                            </button>
-                          )}
                         </div>
+                        </>
+                        )}
                         {fieldErrors[`med-${med._key}-drug`] && (
                           <p role="alert" className="mt-1 text-xs font-medium text-red-600">{fieldErrors[`med-${med._key}-drug`]}</p>
                         )}
@@ -1199,6 +1354,10 @@ export default function PrescriptionsPage() {
                                   type="button"
                                   onClick={() => {
                                     updateMedication(med._key, { drug_id: drug.id, drug_name: drug.name });
+                                    setSelectedDrugDetails((prev) => ({
+                                      ...prev,
+                                      [med._key]: toSelectedDrugDetails(drug),
+                                    }));
                                     setDrugSearches((prev) => ({ ...prev, [med._key]: "" }));
                                     setFieldErrors((prev) => ({ ...prev, [`med-${med._key}-drug`]: "" }));
                                   }}
@@ -1283,7 +1442,8 @@ export default function PrescriptionsPage() {
                       </div>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
 
               <div>

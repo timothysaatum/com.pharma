@@ -390,6 +390,15 @@ export const localRead = {
     return buildPagination(rows, page, page_size, total);
   },
 
+  async getDrugById(id: string): Promise<Drug | null> {
+    const db = await getDb();
+    const rows = await db.select<Drug[]>(
+      `SELECT * FROM drugs WHERE id = $1 AND is_deleted = 0 LIMIT 1`,
+      [id],
+    );
+    return rows?.[0] ?? null;
+  },
+
   async getDrugCategories(
     parentId?: string,
     organizationId?: string
